@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -119,3 +120,48 @@ def test_field_names_inside_a_korean_message_are_replaced_on_screen() -> None:
 def test_table_shape_is_kept_when_names_are_masked() -> None:
     cleaned = sanitize_external_ai_source_text("| 부서 | 성명 | 내선 |\n| 시설팀 | 홍길동 | 1127 |")
     assert cleaned.splitlines()[1] == "| 시설팀 | [이름 제거] | 1127 |"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "접수 담당자는 홍길동입니다.",
+        "작성: 기획예산과 홍길동",
+        "검토 홍길동 / 승인 부서장",
+        "기안 홍길동 (인사과) / 전결 부서장",
+        "인사위원회 간사 홍길동",
+        "본 공고의 담당은 홍길동 주무관이다.",
+        "면접 안내는 홍길동 선생님이 맡습니다.",
+        "홍길동(인사팀장)",
+        "홍길동 과장(인사팀)에게 제출",
+    ],
+)
+def test_names_next_to_a_role_step_or_title_are_removed(line: str) -> None:
+    cleaned = sanitize_external_ai_source_text(line)
+    assert "홍길동" not in cleaned
+    assert "[이름 제거]" in cleaned
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "평가 담당자는 사전에",
+        "담당자는 신청자에게 결과를 안내함",
+        "작성: 이력서 및 자기소개서",
+        "검토: 지원서",
+        "검토 신청건 / 승인 처리",
+        "검토 예산안 / 확인 정산표",
+        "정책국 국장 보고 자료 작성",
+        "연구원 과장급 이상 대상 교육",
+        "이용자 대리 신청 처리",
+        "안전과 과장 결재 문서 관리",
+    ],
+)
+def test_work_text_that_only_looks_like_a_name_is_kept(line: str) -> None:
+    assert sanitize_external_ai_source_text(line) == line
+
+
+def test_boxes_marked_hidden_are_not_drawn_by_their_own_display_rule() -> None:
+    page = (Path(main.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'id="reviewNcsMappingNotice" class="mapping-review-notice"' in page
+    assert "[hidden] { display:none !important; }" in page

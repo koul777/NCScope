@@ -56,7 +56,7 @@ _COMMON_WORD = (
     # "지정된", "안내문", "선정표"처럼 두 글자 업무 낱말에 토씨나 끝말이 붙은 것. "유지은", "이동원"처럼 이름으로도 쓰는 짝은 이름으로 봄.
     r"|(?:전원|전체|전결|전용|전산|전기|주관|주재|주도|주요|지시|지원|선임|선발|선정|임명|임용|위임|위촉|부재|부서|변경|양성|안내|안전|명단|인원|인력"
     r"|연락|유의|문의|문서|조사|조치|조율|기준|기록|용역|허가|공사|공고|현장|현황|예산|정산|정비|설비|설계|신규|심사|심의|민원|복무|홍보|구매|장비|지역|기관|구역|조직|서류|차량|계약|견적|문화|정부|승인|승진|나열|갈등|피해|조달|기술|성실|신속|신뢰)"
-    r"[은는이가을를의에도만로서표문안비함된할한중시후급자별용원등도철재하되받해성란]|도서관|박물관|미술관|체육관|우체국|방송국|소방서|경찰서|여객선|연구소|사무소|보건소|대학원|유치원|어린이|송수관|배수관|지하철|장학금|보조금|지원금|공문서|제안서|보고서|기안문|주차권|안전모|인건비|유지비|유지보|구성[원품]|신고[서자]|이동[식용]|변동[분률]|연수[생원]|서명란|선임이|(?:지정|조정|신고|구성|유지|이동|변동|서명)[된될할한함하되표안문])"
+    r"[은는이가을를의에도만로서표문안비함된할한중시후급자별용원등도철재하되받해성란]|도서관|박물관|미술관|체육관|우체국|방송국|소방서|경찰서|여객선|연구소|사무소|보건소|대학원|유치원|어린이|송수관|배수관|지하철|장학금|보조금|지원금|공문서|제안서|보고서|기안문|주차권|안전모|인건비|유지비|유지보|구성[원품]|신고[서자]|이력서|(?:신청|지원|채용|설명|추천|명세|소개|서약|지침|심사|공고|예산|정산)[서건안표분함철란]|이동[식용]|변동[분률]|연수[생원]|서명란|선임이|(?:지정|조정|신고|구성|유지|이동|변동|서명)[된될할한함하되표안문])"
 )
 _LABELED_PERSON_RE = re.compile(
     r"(?P<label>(?:채용\s*)?담당자(?:명)?|성[ \t]*명|이름)" + _LABEL_NOTE + r"\s*[:：|]\s*"
@@ -103,7 +103,7 @@ _PERSON_BESIDE_CONTACT_RE = re.compile(
 )
 # 아래 규칙은 번호가 없는 줄에도 씀. 역할이나 부서 바로 뒤의 세 글자 이름만 봄.
 _ROLE = (
-    r"(?:작성자|검토자|확인자|승인자|결재자|책임자|실무자|전임자|후임자|감독자|감독관|[수발]신인?|받는 사람|(?:채용|인사|접수|실무|업무)담당자?|담당자|담당주무관|면접관|면접위원|심사위원"
+    r"(?:작성자|검토자|확인자|승인자|결재자|책임자|실무자|전임자|후임자|감독자|감독관|[수발]신인?|받는 사람|(?:채용|인사|접수|실무|업무)담당자?|담당자|담당주무관|간사|면접관|면접위원|심사위원"
     r"|[가-힣]{0,8}(?:팀장|부장|실장|과장|센터장|처장|국장|소장|단장|위원장))"
 )
 _AFTER_NAME_WITH_TITLE = r"(?:[이가은는의께 \t,/()|]|$)"
@@ -114,6 +114,27 @@ _ROLE_THEN_PERSON_RE = re.compile(
     rf"(?<![가-힣])(?P<label>{_ROLE}){_LABEL_NOTE}(?:[ \t]*[:：=\-–~\[<(][ \t]*|[ \t]+)(?:[가-힣]{{1,12}}[팀과실부처국단][ \t]+)?{_NOT_A_PERSON}{_COMMON_WORD}"
     rf"(?:{_SURNAME}[가-힣]{{2}}{_SUBJECT_PARTICLE}|{_FULL_NAME}(?=[ \t]*(?:$|[(,/|)\]>]|외 \d|(?:{_JOB_TITLE}|교수){_AFTER_NAME_WITH_TITLE}|(?:앞|님|씨)(?![가-힣])))|{_BEFORE_PARTICLE})"
 )
+# "접수 담당자는 홍길동입니다."
+_ROLE_IS_PERSON_RE = re.compile(
+    rf"(?<![가-힣])(?P<label>{_ROLE})[은는][ \t]+(?:[가-힣]{{1,12}}[팀과실부처국단][ \t]+)?{_NOT_A_PERSON}{_COMMON_WORD}"
+    rf"(?:{_COMPOUND_SURNAME}[가-힣]{{1,2}}|{_SURNAME}[가-힣]{{2}})(?=입니다|이며|이고|이다|[ \t]*{_JOB_TITLE})"
+)
+# "홍길동 주무관이", "홍길동(인사팀장)"처럼 직위가 바로 이어지는 이름. 앞말과 상관없이 가림.
+# "선임", "책임"은 업무 글에도 흔해 빼고, "정책국 국장"처럼 부서로 끝나는 말도 뺌.
+_TITLE_AFTER_NAME = r"(?:주임|대리|과장|차장|팀장|부장|실장|계장|국장|처장|주무관|사무관|서기관|연구원|연구사|교수|박사|선생님|매니저)"
+_PERSON_THEN_TITLE_RE = re.compile(
+    rf"(?<![가-힣]){_NOT_A_PERSON}{_COMMON_WORD}(?!연구원)(?:{_COMPOUND_SURNAME}[가-힣]{{1,2}}|{_SURNAME}(?![가-힣][팀과실부처국단소회관])[가-힣]{{2}})"
+    rf"(?=[ \t]+{_TITLE_AFTER_NAME}(?:[이가은는의께에을를과와 \t,/().|]|입니다|$)|[ \t]*\([가-힣 ]{{0,10}}{_TITLE_AFTER_NAME}\))"
+)
+# "작성: 기획예산과 홍길동", "검토 홍길동 / 승인 …". 쌍점이 없으면 결재 단계가 둘 이상 적힌 줄만 봄.
+_SIGN_STEP = r"(?:기안|작성|검토|확인|승인|결재|전결)"
+_SIGN_STEP_THEN_PERSON = (
+    rf"(?:[가-힣]{{1,12}}[팀과실부처국단][ \t]+)?{_NOT_A_PERSON}{_COMMON_WORD}{_FULL_NAME}"
+    rf"(?=[ \t]*(?:{_JOB_TITLE}[ \t]*)?(?:$|[(,/|)]))"
+)
+_SIGN_STEP_COLON_RE = re.compile(rf"(?<![가-힣])(?P<label>{_SIGN_STEP})[ \t]*[:：][ \t]*{_SIGN_STEP_THEN_PERSON}")
+_SIGN_STEPS_RE = re.compile(rf"(?<![가-힣])(?P<label>{_SIGN_STEP})[ \t]+{_SIGN_STEP_THEN_PERSON}")
+_SEVERAL_SIGN_STEPS_RE = re.compile(rf"(?:^|[/|,][ \t]*){_SIGN_STEP}[ \t][^/|,]{{1,30}}[/|,][ \t]*{_SIGN_STEP}(?![가-힣])")
 # "운영지원과 홍길동에게", "안전실 홍길동 차장이".
 _DEPARTMENT_THEN_PERSON_RE = re.compile(
     rf"(?P<label>[팀과실부처국단]|(?<![가-힣])담당)[ \t]+{_NOT_A_PERSON}{_COMMON_WORD}"
@@ -225,9 +246,11 @@ def sanitize_external_ai_source_text(value: object, *, max_chars: int | None = N
             lambda match: f"{match.group('label')}: [이름 제거]",
             line,
         )
-        for rule in (_ROLE_THEN_PERSON_RE, _ENGLISH_PERSON_RE):
+        sign_steps = (_SIGN_STEP_COLON_RE, _SIGN_STEPS_RE) if _SEVERAL_SIGN_STEPS_RE.search(line) else (_SIGN_STEP_COLON_RE,)
+        for rule in (_ROLE_THEN_PERSON_RE, _ROLE_IS_PERSON_RE, *sign_steps, _ENGLISH_PERSON_RE):
             line = rule.sub(lambda match: f"{match.group('label')}: [이름 제거]", line)
         line = _DEPARTMENT_THEN_PERSON_RE.sub(lambda match: f"{match.group('label')} [이름 제거]", line)
+        line = _PERSON_THEN_TITLE_RE.sub("[이름 제거]", line)
         line = _DATED_PERSON_RE.sub(lambda match: f"{match.group('label')}[이름 제거]", line)
         without_contact = _KOREAN_PHONE_RE.sub("[전화번호 제거]", _EMAIL_RE.sub("[이메일 제거]", line))
         if without_contact != line:

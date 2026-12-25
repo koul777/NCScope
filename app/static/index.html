@@ -127,6 +127,8 @@
     .coordinate-evidence-row.unscoped { border-left-color:#b7791f; background:#fffbeb; }
     .coordinate-evidence-row.invalid { border-left-color:#b91c1c; background:#fff1f2; }
     .coordinate-evidence-group { margin:4px 0 0; color:#7a4a09; font-size:11.5px; font-weight:800; }
+    /* 아래처럼 display를 정한 칸도 hidden이면 숨긴다. 없으면 빈 노란 칸이 보인다. */
+    [hidden] { display:none !important; }
     .mapping-review-notice { display:grid; gap:5px; margin-top:8px; padding:9px 10px; border:1px solid #f0c36d; border-radius:10px; background:#fffbeb; color:#6f4609; font-size:11.5px; line-height:1.45; }
     .mapping-review-notice p { margin:0; }
     .ncs-table { width:100%; border-collapse:collapse; font-size:13px; }
