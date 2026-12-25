@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -9,9 +10,27 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
+# Each test process gets its own database. The default is ncscope.db in the
+# working folder: parallel workers would share it, and it can hold real reviews.
+_TEST_DATABASE_DIR = tempfile.TemporaryDirectory(prefix="ncscope-test-", ignore_cleanup_errors=True)
+os.environ.setdefault("DATABASE_URL", f"sqlite:///{Path(_TEST_DATABASE_DIR.name, 'ncscope.db').as_posix()}")
 if str(ROOT) in sys.path:
     sys.path.remove(str(ROOT))
 sys.path.insert(0, str(ROOT))
+
+
+@pytest.fixture(autouse=True)
+def _official_ncs_name_caches():
+    """Fill the caches built from the official detail catalog before a test replaces it.
+
+    Otherwise the caches are built from the replacement and stay for the next
+    test in the same process, so results depend on the order of the tests.
+    """
+    client = sys.modules.get("app.services.ncs_mcp_client")
+    if client is not None:
+        client._official_detail_names_by_key()
+        client._active_official_detail_codes()
+    yield
 
 
 @pytest.fixture
