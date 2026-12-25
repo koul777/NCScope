@@ -5,6 +5,8 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from app.services.external_ai_privacy import sanitize_external_ai_source_text
+
 
 QUALITY_POLICY_VERSION = "ncs-field-realism-v24"
 
@@ -435,7 +437,9 @@ def sanitize_feedback_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         value = value.strip()
         if len(value) > max_length:
             raise ValueError(f"{field} must be at most {max_length} characters")
-        sanitized[field] = value
+        # Reviewers paste the document line they are correcting; the store keeps
+        # this value as ``note_redacted``.
+        sanitized[field] = sanitize_external_ai_source_text(value) if field == "note" else value
 
     for field, max_length in (("question_text", 1600), ("ncs_code", 64), ("method", 64)):
         if field not in payload or payload.get(field) is None:

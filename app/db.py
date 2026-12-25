@@ -12,6 +12,9 @@ engine = create_engine(
     DATABASE_URL,
     future=True,
     pool_pre_ping=True,
+    # A failed save is logged with its traceback; keep file names, question text
+    # and review tokens out of that log.
+    hide_parameters=True,
     connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
 )
 

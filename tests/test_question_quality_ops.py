@@ -402,3 +402,17 @@ def test_aggregate_quality_metrics_has_safe_zero_denominators() -> None:
         "escalation_rate": 0.0,
         "issue_counts": {},
     }
+
+
+def test_review_note_is_stored_without_contact_details() -> None:
+    feedback = sanitize_feedback_payload(
+        {
+            "run_id": "run-1",
+            "question_hash": "hash-1",
+            "verdict": "needs_edit",
+            "issue_codes": ["too_generic"],
+            "note": "원문은 '담당자 홍길동 주임 070-1234-5678'인데 질문이 너무 넓습니다.",
+        }
+    )
+    assert "홍길동" not in feedback["note"] and "5678" not in feedback["note"]
+    assert "질문이 너무 넓습니다." in feedback["note"]

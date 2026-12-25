@@ -269,10 +269,25 @@ def _exact_detail_hint_matches(
 
 
 _CLEAN_TEXT_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_CLEAN_TEXT_LINK_RE = re.compile(r"\[(.*?)\]\([^)]*\)")
+# "[붙임 1] 누리집 [주소](https://…)": the link starts at its own bracket.
+_CLEAN_TEXT_LINK_RE = re.compile(r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\([^)\n]*\)")
 _CLEAN_TEXT_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_CLEAN_TEXT_TAG_RE = re.compile(r"<[^>]+>")
-_CLEAN_TEXT_EMPHASIS_RE = re.compile(r"[*_`~]+")
+# "<보안 교육> 이수자" is text; only markup goes. Korean words without "=" are not a tag,
+# unless the name is a real HTML element.
+_CLEAN_TEXT_TAG_RE = re.compile(
+    r"</?(?:a|b|i|u|s|p|br|hr|em|img|col|sub|sup|ins|del|div|pre|svg|code|span|font|mark|small|strong"
+    r"|table|thead|tbody|tfoot|tr|t[dh]|colgroup|caption|ul|ol|li|dl|dt|dd|h[1-6]|html|head|body|title"
+    r"|meta|link|style|script|noscript|iframe|frame|object|embed|form|input|button|select|textarea"
+    r"|audio|video|source|base|math|template)\b[^<>]*>"
+    r"|<(?!(?=[^<>=]*>)[^<>=]*[가-힣])[^<>]+>",
+    re.IGNORECASE,
+)
+# A single "~" is how Korean documents write a range (3~5년), so only the paired
+# strikethrough mark is markup.
+_CLEAN_TEXT_EMPHASIS_RE = re.compile(r"[*_`]+|~{2,}")
+# Kordoc 4.24 escapes literal Markdown characters ("3\~5년", "\* 해당자").
+_CLEAN_TEXT_ESCAPE_RE = re.compile(r"\\([\\|~<>\[\]#$*_`])")
+_CLEAN_TEXT_ESCAPED = {"~": "\x01", "<": "\x02", "*": "", "_": "", "`": ""}
 _CLEAN_TEXT_SPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _CLEAN_TEXT_NEWLINES_RE = re.compile(r"\n{2,}")
 
@@ -283,9 +298,16 @@ def _clean_text(value: Any, *, normalize_nfkc: bool = True, preserve_blank_lines
         text = unicodedata.normalize("NFKC", text)
     text = _CLEAN_TEXT_IMAGE_RE.sub("", text)
     text = _CLEAN_TEXT_LINK_RE.sub(r"\1", text)
+    escaped = "\\" in text
+    if escaped:
+        text = _CLEAN_TEXT_ESCAPE_RE.sub(
+            lambda match: _CLEAN_TEXT_ESCAPED.get(match[1], match[1]), text
+        )
     text = _CLEAN_TEXT_BR_RE.sub("\n", text)
     text = _CLEAN_TEXT_TAG_RE.sub(" ", text)
     text = _CLEAN_TEXT_EMPHASIS_RE.sub("", text)
+    if escaped:
+        text = text.replace("\x01", "~").replace("\x02", "<")
     text = _CLEAN_TEXT_SPACE_RE.sub(" ", text)
     if not preserve_blank_lines:
         text = _CLEAN_TEXT_NEWLINES_RE.sub("\n", text)
@@ -308,6 +330,12 @@ def _is_separator_row(cells: list[str]) -> bool:
     return bool(cells) and all(not cell or re.fullmatch(r"[-: ]+", cell or "") for cell in cells)
 
 
+# "1." and "가." number an item; "1.5배" and "2026. 12. 1." are values.
+_ITEM_MARKER_RE = re.compile(
+    r"^(?:[-*•○●□■\xa1]|(?!\d{1,3}\.\d{1,2}(?!\d)|\d{1,4}\s*\.\s*\d{1,2}\s*\.)\d+[.)]|[가-힣][.)])\s*"
+)
+
+
 def _split_items(text: str, *, normalize_nfkc: bool = True) -> list[str]:
     value = _clean_text(text, normalize_nfkc=normalize_nfkc)
     if not value:
@@ -317,7 +345,7 @@ def _split_items(text: str, *, normalize_nfkc: bool = True) -> list[str]:
     output: list[str] = []
     seen: set[str] = set()
     for part in parts:
-        item = re.sub(r"^(?:[-*•○●□■\xa1]|\d+[.)]|[가-힣][.)])\s*", "", part.strip())
+        item = _ITEM_MARKER_RE.sub("", part.strip())
         if item and item not in seen:
             seen.add(item)
             output.append(item)
@@ -1674,8 +1702,9 @@ def _html_table_grid(raw_table: str) -> list[tuple[list[str], set[int]]]:
             body = raw_cell_match.group("body")
             while column in logical:
                 column += 1
+            # "&lt;확인서&gt;" is text; unescaped as is, it would be dropped as a tag.
             text = _clean_text(
-                html.unescape(re.sub(r"<[^>]+>", " ", body)),
+                html.unescape(re.sub(r"<[^>]+>", " ", body).replace("&lt;", "\\<")),
                 normalize_nfkc=False,
             )
             colspan = _bounded_html_cell_span(attrs, "colspan")
@@ -4483,6 +4512,9 @@ def _stamp_kordoc_result(
         "build_identity": sanitized_build_identity,
     }
     stamped = dict(result)
+    if isinstance(stamped.get("markdown"), str):
+        # The text also goes into prompts and previews as is.
+        stamped["markdown"] = stamped["markdown"].replace("\\~", "~")
     stamped["parser"] = parser
     stamped["parser_version"] = parser_version
     stamped["parser_execution"] = sanitized_execution
@@ -5115,6 +5147,26 @@ def _parser_provenance(parsed: dict[str, Any]) -> dict[str, Any]:
     return provenance
 
 
+_SIDE_BY_SIDE_SECTIONS = frozenset(
+    {"duties", "qualifications", "preferences", "knowledge", "skills", "attitudes"}
+)
+
+
+def _side_by_side_values(cells: list[str]) -> list[tuple[str, str]]:
+    """Read "담당업무 | 값 | 자격요건 | 값" rows; empty when the row is not one."""
+
+    labels = [(i, section) for i, cell in enumerate(cells) if (section := _section_for_label(cell))]
+    if len(labels) < 2 or any(section not in _SIDE_BY_SIDE_SECTIONS for _, section in labels):
+        return []
+    ends = [index for index, _ in labels[1:]] + [len(cells)]
+    pairs = [
+        (section, " ".join(cells[index + 1 : end]).strip())
+        for (index, section), end in zip(labels, ends)
+    ]
+    # Labels next to each other are column headings, not label/value pairs.
+    return pairs if all(value for _, value in pairs) else []
+
+
 def structure_job_description(parsed: dict[str, Any], filename: str = "") -> dict[str, Any]:
     markdown = str(parsed.get("markdown") or "")
     _validate_html_table_document_budget(markdown)
@@ -5159,7 +5211,8 @@ def structure_job_description(parsed: dict[str, Any], filename: str = "") -> dic
                 )
             ]
         for item, detail_hint, ordinal in items:
-            if not item:
+            # "[담당업무]" leaves only its closing bracket behind.
+            if not any(char.isalnum() for char in item):
                 continue
             item_key = _norm(item) or item
             if item_key in section_text_keys[section]:
@@ -5199,6 +5252,11 @@ def structure_job_description(parsed: dict[str, Any], filename: str = "") -> dic
         if cells:
             if _is_separator_row(cells):
                 continue
+            pairs = _side_by_side_values(cells)
+            if pairs:
+                for current, value in pairs:
+                    add(current, value, line=line_no)
+                continue
             label_index = next((i for i, cell in enumerate(cells) if _section_for_label(cell)), -1)
             if label_index >= 0:
                 current = _section_for_label(cells[label_index])
@@ -5215,6 +5273,19 @@ def structure_job_description(parsed: dict[str, Any], filename: str = "") -> dic
             heading_text,
         )
         heading_text = re.sub(r"^(?:\d+[.)]|[가-힣][.)])\s*", "", heading_text)
+        marked = re.split(r"[\[【<＜〈(（]\s*(지식|기술|태도)\s*[\]】>＞〉)）]\s*:?", heading_text)
+        if len(marked) > 1 and not marked[0].strip() and (
+            # "(기술)" under 자격요건 names a job group, not the skills section.
+            marked[1] == "지식" or current in {"ability_units", "knowledge", "skills", "attitudes"}
+        ):
+            for name, value in zip(marked[1::2], marked[2::2]):
+                current = {"지식": "knowledge", "기술": "skills", "태도": "attitudes"}[name]
+                if value.strip():
+                    add(current, value.strip(), line=line_no)
+            continue
+        bracketed = re.match(r"^[\[【<＜〈]\s*([^\]】>＞〉]{2,20}?)\s*[\]】>＞〉]\s*(.*)$", heading_text)
+        if bracketed and _section_for_label(bracketed[1]):
+            heading_text = f"{bracketed[1]} {bracketed[2]}".strip()
         transitions = _split_inline_section_transitions(heading_text)
         if transitions:
             prefix, segments = transitions
@@ -5283,6 +5354,11 @@ def structure_job_description(parsed: dict[str, Any], filename: str = "") -> dic
                                 add("ncs_detail", hierarchy_detail, block=block)
                     classification_context = classification_context or _row_contains_classification_marker(values)
                     if _row_declares_no_ncs_mapping(values):
+                        continue
+                    pairs = _side_by_side_values(values)
+                    if pairs:
+                        for section, value in pairs:
+                            add(section, value, block=block)
                         continue
                     label_index = next((i for i, cell in enumerate(values) if _section_for_label(cell)), -1)
                     abbreviated_detail = False
@@ -5686,6 +5762,15 @@ def _split_numbered_item_by_safe_commas(
     return [{"text": _final_clean_ability_text(text), "ordinal": ordinal}]
 
 
+def _split_joined_official_names(text: str) -> list[str]:
+    """Split "인사기획·인력채용" only when every piece is an official unit name of its own."""
+    official_keys = _official_ncs_unit_name_keys()
+    pieces = [piece.strip() for piece in re.split(r"[·‧∙ㆍᆞ･/]", text)]
+    if len(pieces) < 2 or _norm(text) in official_keys:
+        return [text]
+    return pieces if all(_norm(piece) in official_keys for piece in pieces) else [text]
+
+
 def _split_numbered_ability_units(value: str) -> list[dict[str, str]]:
     # Keep line starts until markers have been checked; flattening whitespace
     # first makes an embedded customer number indistinguishable from a code.
@@ -5720,13 +5805,20 @@ def _split_numbered_ability_units(value: str) -> list[dict[str, str]]:
     if not matches:
         comma_parts = [_final_clean_ability_text(part) for part in _split_top_level_commas(text)]
         comma_parts = [part for part in comma_parts if part]
-        if (
+        official_keys = _official_ncs_unit_name_keys()
+        # A long cell is still a list when at least half of it is NCS unit names.
+        mostly_names = 2 * sum(_norm(part) in official_keys for part in comma_parts) >= len(comma_parts)
+        if not (
             len(comma_parts) > 1
-            and len(text) <= 240
+            and (len(text) <= 240 or mostly_names)
             and all(len(part) <= 80 for part in comma_parts)
         ):
-            return [{"text": part, "ordinal": ""} for part in comma_parts]
-        return [{"text": text, "ordinal": ""}]
+            comma_parts = [text]
+        return [
+            {"text": name, "ordinal": ""}
+            for part in comma_parts
+            for name in _split_joined_official_names(part)
+        ]
 
     output: list[dict[str, str]] = []
     prefix = _final_clean_ability_text(text[: matches[0].start()].strip(" ,;"))
@@ -6159,6 +6251,9 @@ def _parenthetical_ability_headings(text: str) -> list[dict[str, str]]:
     return result
 
 
+_EMPTY_ABILITY_KEYS = frozenset({"", "해당없음", "해당사항없음", "없음", "미개발"})
+
+
 def _numbered_parenthetical_detail_hint(hint: str, declared: dict[str, str]) -> str:
     """Remove a source ordinal only when the remaining scope is exact."""
     match = re.fullmatch(r"\d{1,2}[.)]\s*(.+)", hint)
@@ -6209,7 +6304,8 @@ def _split_ability_unit_entries(
     explicit_switch = bool(
         re.search(rf"[{bullet_class}]\s*\([^\n()]{{1,80}}\)", text)
     )
-    if len(bullet_matches) == 1 and not leading_bullet and not explicit_switch:
+    bullet_after_comma = bool(re.search(rf"[,;]\s*[{bullet_class}]", text))
+    if len(bullet_matches) == 1 and not (leading_bullet or explicit_switch or bullet_after_comma):
         detail_hint, body = _leading_parenthetical(text)
         item = _final_clean_ability_text(_strip_full_ncs_code_prefix(body))
         return (
@@ -6224,7 +6320,7 @@ def _split_ability_unit_entries(
         )
     ) >= 2:
         text = re.sub(r"\s*\n+\s*", " ", text)
-    generic_bullet_split = len(bullet_matches) >= 2 or leading_bullet
+    generic_bullet_split = len(bullet_matches) >= 2 or leading_bullet or bullet_after_comma
     bullet_pattern = (
         rf"(?=\s*[{bullet_class}]\s*(?:\(|\d{{1,2}}\s*[.)]|[A-Za-z가-힣]))"
         if generic_bullet_split
@@ -6278,7 +6374,7 @@ def _split_ability_unit_entries(
             item = _final_clean_ability_text(
                 _strip_full_ncs_code_prefix(str(numbered_item.get("text") or ""))
             )
-            if not item or item in {"-", "?대떦?놁쓬", "?놁쓬", "誘멸컻諛?"}:
+            if not item or _norm(item) in _EMPTY_ABILITY_KEYS:
                 continue
             if subgroup:
                 item = f"{subgroup}: {item}"
@@ -6294,6 +6390,450 @@ def _split_ability_unit_entries(
                 }
             )
     return output
+
+
+# Notice headings and the review box their text belongs to; "" is none of the four.
+_NOTICE_HEADINGS: dict[str, str] = {
+    **{
+        _norm(alias): field
+        for field, aliases in _NOTICE_REVIEW_ALIASES.items()
+        for alias in aliases
+        if alias != "직무기술서"
+    },
+    **{
+        _norm(name): field
+        for field, names in {
+            "duty_text": (
+                "업무내용", "담당직무", "담당업무내용", "주요업무수행내용", "채용분야담당업무", "주요직무", "세부업무",
+            ),
+            "qualification_text": (
+                "필수사항", "필수요건", "필수조건", "응시요건", "지원조건", "자격조건", "자격기준", "공통자격",
+                "필요자격", "지원자격요건", "응시자격요건",
+            ),
+            "preference_text": (
+                "우대", "우대항목", "우대자격", "가점", "가점항목", "가산점", "가산점항목", "우대가점",
+            ),
+            "": (
+                "근무조건", "근로조건", "보수수준", "처우수준", "전형절차", "전형일정", "전형단계", "채용절차",
+                "채용일정", "선발절차", "시험일정", "접수기간", "접수방법", "원서접수", "응시원서접수", "지원방법",
+                "응시방법", "지원서접수", "제출서류", "합격자발표", "합격자결정", "결격사유", "응시결격사유",
+                "채용결격사유", "유의사항", "응시자유의사항", "문의처", "채용개요", "채용내용", "채용조건",
+            ),
+        }.items()
+        for name in names
+    },
+}
+# These words are also ordinary duty items ("- 급여"), so a low-level bullet or a
+# run of numbered words does not make them a heading.
+_NOTICE_WEAK_HEADINGS = frozenset(
+    _norm(name)
+    for name in (
+        "채용분야", "채용인원", "모집분야", "모집부문", "모집인원", "보수", "급여", "임금", "처우", "복리후생",
+        "근무지", "근무장소", "근무시간", "근무기간", "근무형태", "계약기간", "임용", "임용예정일", "기타",
+        "기타사항",
+    )
+)
+_NOTICE_POSITION_COLUMNS = frozenset(
+    _norm(name)
+    for name in (
+        "채용분야", "모집분야", "모집부문", "응시분야", "채용직종", "채용직급", "직종", "직급", "직무", "인원",
+        "채용인원", "모집인원", "선발인원",
+    )
+)
+# Of those, the ones that name the position; 직무 says more than 직종 or 모집부문.
+_NOTICE_POSITION_NAMES = (
+    "채용분야", "모집분야", "모집부문", "응시분야", "채용직종", "직종", "분야", "직무", "직무명", "채용직무",
+)
+_NOTICE_POSITION_LINE_RE = re.compile(
+    r"^(?:" + "|".join(sorted(_NOTICE_POSITION_NAMES, key=len, reverse=True)) + r")\s*\d{0,2}\s*[:：]\s*(.{1,40})$"
+)
+# Column names that a table header leaves behind when its row is read as text.
+_NOTICE_COLUMN_KEYS = (
+    _NOTICE_POSITION_COLUMNS
+    | (_NOTICE_WEAK_HEADINGS - {"급여", "보수", "임용", "처우", "기타"})
+    | {_norm(name) for name in ("구분", "분야", "비고", "연번", "번호", "합계", "대상", "내용", "주요내용")}
+)
+_NOTICE_TOP_MARKER_RE = re.compile(
+    r"^(?:#{1,6}|\d{1,2}[.)]|\d{1,2}\s+(?=[가-힣]{2})|[가-힣][.)]|[IVX]+[.)]|[□■▣◆◇▢◼▶【\[<])\s*"
+)
+# ᄋ and ᆞ are old Hangul letters that Hangul files use as round bullets.
+_NOTICE_LOW_MARKER_RE = re.compile(r"^(?:[-*•●·‧∙ㆍ○◦▪❍ㅇᄋᆞ※]|[\uf000-\uf8ff])\s*")
+# "간호사 면허 소지자(필수)", "[우대] 병동 경력": the line itself says which box it belongs to.
+_NOTICE_REQUIRED_RE = re.compile(r"^\W*필수\s*[)\]>:]|[(\[<]\s*필수\s*[)\]>]\s*$")
+_NOTICE_PREFERRED_RE = re.compile(r"^\W*우대(?:사항|조건|요건)?\s*[)\]>:]|[(\[<]\s*우대\s*[)\]>]\s*$")
+_NOTICE_NUMBER_RE = re.compile(r"^\D{0,2}?(\d{1,2})[.)]")
+_NOTICE_CELL_ITEM_RE = re.compile(
+    r"^(?:[-*•●·‧∙ㆍ○◦▪❍◼■□ㅇᄋᆞ※①-⑳]|[\uf000-\uf8ff]|\d{1,2}[.)]|\((?:필수|우대|공통|신입|경력)\))"
+)
+
+
+def _notice_heading_parts(line: str, *, in_list: bool = False) -> tuple[str, str] | None:
+    """Return (review box, inline value) for a notice heading, None for body text."""
+
+    raw = str(line or "").strip()
+    if not raw or raw.startswith("|"):
+        return None
+    low = bool(_NOTICE_LOW_MARKER_RE.match(raw))
+    text = _clean_text(raw)
+    body = _strip_notice_marker(text)
+    top = bool(_NOTICE_TOP_MARKER_RE.match(text))
+    bracket = re.match(r"^[【\[<]\s*([^】\]>]{2,20}?)\s*[】\]>]\s*:?\s*(.*)$", body)
+    if bracket and _norm(bracket[1]) in _NOTICE_HEADINGS:
+        return _NOTICE_HEADINGS[_norm(bracket[1])], bracket[2].strip()
+    body = re.sub(r"^[【\[<]\s*[^】\]>]{1,6}\s*[】\]>]\s*", "", body)
+    body = _NOTICE_TOP_MARKER_RE.sub("", body)
+    split = re.match(r"^([^:(]*)(\([^)]*\))?\s*(:?)\s*(.*)$", body, flags=re.DOTALL)
+    head, colon, value = split[1].strip(), split[3], split[4].strip()
+    value = value if colon else ""
+    if re.search(r"\d", split[2] or ""):
+        value = f"{split[2]} {value}".strip()  # "응시자격(경력 3년 이상)", "우대사항(2026. 12. 1. 기준)"
+    key = _norm(re.sub(r"\s*(?:등|안내)$", "", head))
+    if key in _NOTICE_HEADINGS:
+        return _NOTICE_HEADINGS[key], value
+    if low:
+        return None
+    if key in _NOTICE_WEAK_HEADINGS:
+        return None if in_list and not value else ("", value)
+    if top and not in_list and not colon and len(head) <= 30:
+        # "3. 전형절차 및 일정", "2. 모집인원 및 응시자격"
+        parts = [_norm(part) for part in re.split(r"\s*(?:및|[/,·])\s*", head)]
+        known = [_NOTICE_HEADINGS[part] for part in parts if part in _NOTICE_HEADINGS]
+        if len(parts) > 1 and (known or parts[0] in _NOTICE_WEAK_HEADINGS):
+            return next((field for field in known if field), ""), ""
+    return None
+
+
+def _notice_marker(line: str) -> tuple[str, int]:
+    """Return the kind and number of a line's marker, to tell siblings from content."""
+
+    text = re.sub(r"^#{1,6}\s*", "", line.strip()).strip("*_ ")
+    if number := re.match(r"(\d{1,2})[.)]", text):
+        return "number", int(number[1])
+    if letter := re.match(r"([가나다라마바사아자차카타파하])[.)]", text):
+        return "letter", "가나다라마바사아자차카타파하".index(letter[1]) + 1
+    if symbol := re.match(r"[□■▣◆◇▢◼▶【\[\-*•●·‧∙ㆍ○◦▪❍ㅇ]", text):
+        return symbol[0], 0
+    return ("#", 0) if line.startswith("#") else ("", 0)
+
+
+def _notice_rank(kind: str) -> int:
+    """Return how deep a marker usually sits: 1. above □ above 가. above ○ above -."""
+
+    for rank, kinds in enumerate(("number #", "□ ■ ▣ ◆ ◇ ▢ ◼ ▶ 【 [", "letter", "○ ◦ ● ❍ ㅇ")):
+        if kind in kinds.split():
+            return rank
+    return 4
+
+
+def _notice_cell_lines(cell: str) -> list[str]:
+    """Undo line wrapping inside a table cell while keeping its bulleted items apart."""
+
+    lines = [line.strip() for line in str(cell or "").split("\n") if line.strip()]
+    if not any(_NOTICE_CELL_ITEM_RE.match(line) for line in lines):
+        return [" ".join(lines)] if lines else []
+    out: list[str] = []
+    for line in lines:
+        if out and not _NOTICE_CELL_ITEM_RE.match(line):
+            out[-1] = f"{out[-1]} {line}"
+        else:
+            out.append(line)
+    return out
+
+
+def _flatten_inner_tables(table: str) -> str:
+    """Read a table inside a cell as that cell's text."""
+
+    depth = 0
+
+    def outer_only(match: re.Match[str]) -> str:
+        nonlocal depth
+        tag = match[0].lower()
+        if "table" in tag:
+            depth += -1 if tag.startswith("</") else 1
+            return " "
+        return match[0] if depth <= 1 else " "
+
+    return re.sub(r"(?i)</?(?:table|tr|t[dh])\b[^<>]*>", outer_only, table)
+
+
+def _notice_units(markdown: str) -> list[tuple[int, str, list[list[str]]]]:
+    """Return (line number, text, table rows) in document order."""
+
+    units: list[tuple[int, str, list[list[str]]]] = []
+    lines = markdown.splitlines()
+    index = 0
+    while index < len(lines):
+        start, raw = index, lines[index].strip()
+        index += 1
+        if raw.lower().startswith("<table"):
+            depth, chunk = 0, []
+            for index in range(start, len(lines)):
+                line = lines[index].lower()
+                chunk.append(lines[index])
+                depth += line.count("<table") - line.count("</table>")
+                if depth <= 0:
+                    break
+            index += 1
+            # "* 접수 마감일 기준" starts an item; cleaning would drop the star and join the lines.
+            table = re.sub(r"(?m)^\s*\\?\*\s+", "- ", _CLEAN_TEXT_BR_RE.sub("\n", "\n".join(chunk)))
+            grid = _html_table_grid(_flatten_inner_tables(table))
+            units.append((start + 1, "", [cells for cells, _fresh in grid]))
+        elif raw.startswith("|"):
+            rows = [_split_table_row(raw)]
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                rows.append(_split_table_row(lines[index]))
+                index += 1
+            units.append((start + 1, "", [row for row in rows if not _is_separator_row(row)]))
+        elif raw and not raw.startswith("!["):
+            units.append((start + 1, raw, []))
+    return units
+
+
+def _notice_row_label(cells: list[str]) -> str:
+    parts: list[str] = []
+    for cell in cells:
+        lines = [_NOTICE_LOW_MARKER_RE.sub("", line).strip() for line in _notice_cell_lines(cell)]
+        parts.append(", ".join(line for line in lines if line))
+    return " / ".join(part for part in parts if part)
+
+
+def _notice_by_tag(field: str, lines: list[str], *, shared: bool = False) -> dict[str, list[str]]:
+    """Put "(우대) …" and "…(필수)" lines into the box their own tag names."""
+
+    boxes: dict[str, list[str]] = {}
+    for line in lines:
+        box = field
+        if field in {"qualification_text", "preference_text"}:
+            if _NOTICE_PREFERRED_RE.search(line) or (shared and line.rstrip(" .").endswith("우대")):
+                box = "preference_text"
+            elif _NOTICE_REQUIRED_RE.search(line):
+                box = "qualification_text"
+        boxes.setdefault(box, []).append(line)
+    return boxes
+
+
+def _notice_of_position(position: str, lines: list[str]) -> list[str]:
+    """With two or more positions, every line says whose duty or qualification it is."""
+
+    return [f"{position}: {_NOTICE_LOW_MARKER_RE.sub('', line)}" for line in lines] if position else lines
+
+
+def _notice_table_texts(rows: list[list[str]], section: str | None) -> dict[str, list[str]]:
+    """Collect review text from a table by its column names, row names or the heading above it."""
+
+    texts: dict[str, list[str]] = {}
+    columns: dict[int, str] = {}
+    name_column = -1
+    several: dict[int, bool] = {}  # whether that column names two or more positions
+
+    def add(field: str, label: str, cell: str, position: str = "") -> None:
+        for box, lines in _notice_by_tag(field, _notice_cell_lines(cell)).items():
+            if label:
+                lines[0] = f"{label}: {_NOTICE_LOW_MARKER_RE.sub('', lines[0])}"
+            texts.setdefault(box, []).extend(_notice_of_position(position, lines))
+
+    for number, row in enumerate(rows):
+        keys = [
+            # "자격요건(우대사항)" is a column of preferences.
+            "우대사항" if re.search(r"\(\s*우대(?:사항|조건|요건)?\s*\)$", cell) else _norm(re.sub(r"\([^()]*\)", "", cell))
+            for cell in row
+        ]
+        filled = [index for index, key in enumerate(keys) if key]
+        if not filled:
+            continue
+        if len({keys[index] for index in filled}) == 1 and len(filled) > 1:
+            continue  # a note spanning the whole row
+        labels = [index for index in filled if keys[index] in _NOTICE_HEADINGS]
+        named = {index: field for index in labels if (field := _NOTICE_HEADINGS[keys[index]])}
+        known = {
+            index for index in filled if keys[index] in _NOTICE_HEADINGS or keys[index] in _NOTICE_COLUMN_KEYS
+        }
+        pairs = [index for index in labels if index + 1 < len(row) and index + 1 not in known and row[index + 1]]
+        if named and labels[0] == filled[0] and len(pairs) == len(labels) > 1:
+            for index in pairs:
+                if field := _NOTICE_HEADINGS[keys[index]]:
+                    add(field, "", row[index + 1])
+            continue
+        header = len(known) == len(filled) > 1 or (
+            number == 0
+            and len(named) > 0
+            and labels[0] != filled[0]
+            and all(len(keys[index]) <= 12 for index in filled)
+        )
+        if header:
+            texts.setdefault("", []).extend(row)
+            if any(keys[index] in _NOTICE_POSITION_COLUMNS for index in filled) or len(set(named.values())) > 1:
+                columns = named or columns
+                name_column = max(
+                    (index for index in filled if keys[index] in _NOTICE_POSITION_NAMES),
+                    key=lambda index: _NOTICE_POSITION_NAMES.index(keys[index]),
+                    default=name_column,
+                )
+                if name_column >= 0 and name_column not in several:
+                    names = {_norm(other[name_column]) for other in rows if name_column < len(other)}
+                    several[name_column] = len(names - _NOTICE_COLUMN_KEYS - {"", "직무", "직무명"}) > 1
+            elif named:
+                # 구분 | 대상 | 가점: each row says one thing, so keep the row together.
+                section = next(iter(named.values()))
+            continue
+        if columns:
+            position = " ".join(row[name_column].split())[:40] if several.get(name_column) and name_column < len(row) else ""
+            for index, field in columns.items():
+                cell = row[index] if index < len(row) else ""
+                before = row[index - 1] if columns.get(index - 1) == field else ""
+                if columns.get(index + 1) == field and index + 1 < len(row) and row[index + 1] != cell:
+                    continue  # the label half of a two-column heading
+                if _NOTICE_HEADINGS.get(_norm(before)) == "preference_text":
+                    field = "preference_text"
+                label = before if before not in {cell, ""} and _norm(before) not in {"필수", "공통", "우대"} else ""
+                add(field, label, cell, position)
+            for index in filled:
+                if index in columns:
+                    continue
+                for line in _notice_cell_lines(row[index]):
+                    # "1. 업무내용: 진단검사" inside a 비고 column.
+                    if (parts := _notice_heading_parts(line)) and all(parts):
+                        add(parts[0], "", parts[1])
+            continue
+        distinct = [row[index] for position, index in enumerate(filled) if not position or row[index] != row[index - 1]]
+        label_key = keys[filled[0]]
+        if label_key in _NOTICE_HEADINGS or (
+            label_key in _NOTICE_WEAK_HEADINGS and not (section and label_key.startswith("기타"))
+        ):
+            if field := _NOTICE_HEADINGS.get(label_key):
+                for cell in distinct[1:]:
+                    add(field, "", cell)
+        elif section and len(distinct) > 1:
+            if number == 0 and all(len(_norm(cell)) <= 8 for cell in distinct):
+                continue  # 구분 | 세부내용
+            add(section, _notice_row_label(distinct[:-1]), distinct[-1])
+        elif section:
+            add(section, "", distinct[0])
+    return texts
+
+
+_INTERVIEW_ROW_RE = re.compile(r"^(?:\d차)?면접(?:전형|시험|심사|평가)?$")
+_INTERVIEW_CRITERIA_RE = re.compile(
+    r"평가|배점|역량|능력|인성|전문성|태도|적합|점수|고득점|심층|\d점|\(\s*\d{1,3}\s*%?\s*\)"
+)
+_INTERVIEW_SCHEDULE_RE = re.compile(r"일시|장소|일정|합격자|결과\s*발표|발표일|통보|안내|지참|신분증|\d{4}\s*[.년]\s*\d{1,2}\s*[.월]")
+
+
+def _notice_interview_rows(units: list[tuple[int, str, list[list[str]]]]) -> list[str]:
+    """Read what a "면접전형 | 100점 | 평가요소" table row says about the interview."""
+
+    out: list[str] = []
+    for _, _, rows in units:
+        for row in rows:
+            cells = [cell for index, cell in enumerate(row) if cell and (not index or cell != row[index - 1])]
+            for index, cell in enumerate(cells[:2]):
+                if not _INTERVIEW_ROW_RE.match(_norm(re.sub(r"\([^()]*\)", "", cell))):
+                    continue
+                lines = [line for value in cells[index + 1 :] for line in _notice_cell_lines(value)]
+                lines = [
+                    line
+                    for line in lines
+                    if _INTERVIEW_CRITERIA_RE.search(line) or not _INTERVIEW_SCHEDULE_RE.search(line)
+                ]
+                name = " ".join(cell.split())
+                if _INTERVIEW_CRITERIA_RE.search("\n".join([name, *lines])):
+                    head = f"{name} {lines.pop(0)}" if lines and len(lines[0]) <= 6 else name
+                    out.append("\n".join([head, *lines]))
+                break
+    return out
+
+
+def _notice_section_texts(
+    units: list[tuple[int, str, list[list[str]]]],
+) -> dict[str, list[str]]:
+    """Collect the text under each notice heading, stopping at the next heading."""
+
+    texts: dict[str, list[str]] = {}
+    field: str | None = None
+    shared = False
+    marker, order, inline, run = "", 0, False, 0
+    named = [
+        "" if rows else (match[1].strip() if (match := _NOTICE_POSITION_LINE_RE.match(_strip_notice_marker(raw))) else "")
+        for _, raw, rows in units
+    ]
+    several = len({_norm(name) for name in named if name}) > 1
+    position = ""
+
+    def put(field: str, lines: list[str]) -> None:
+        for box, kept in _notice_by_tag(field, lines, shared=shared).items():
+            own = box in {"duty_text", "qualification_text", "preference_text"}
+            texts.setdefault(box, []).extend(_notice_of_position(position if own else "", kept))
+
+    numbered = [bool(_NOTICE_NUMBER_RE.match(raw)) for _, raw, _ in units] + [False]
+    was_heading = False
+    for index, (_, raw, rows) in enumerate(units):
+        if several and named[index]:
+            position = named[index]
+        if len(rows) == 1:
+            # "| 1 |  | 모집 분야 및 지원자격 |" is a heading drawn as a small table.
+            filled = [cell for cell in rows[0] if cell]
+            words = [cell for cell in filled if not re.fullmatch(r"[\dIVXⅠ-Ⅹ.]{1,4}", cell)]
+            if len(words) == 1 and len(words[0]) <= 40:
+                if _notice_heading_parts(f"# {words[0]}"):
+                    raw, rows = f"# {words[0]}", []
+                elif len(filled) > 1:
+                    field = ""
+        if rows:
+            for name, lines in _notice_table_texts(rows, field).items():
+                put(name, lines)
+            was_heading = False
+            continue
+        # "1. 급여 / 2. 제출서류 및 자격 검증" is a list of duties, not two sections.
+        in_list = numbered[index] and (
+            numbered[index + 1] or (index > 0 and numbered[index - 1] and not was_heading)
+        )
+        kind, number = _notice_marker(raw)
+        parts = _notice_heading_parts(raw, in_list=in_list)
+        was_heading = parts is not None
+        if parts is not None:
+            field, value = parts
+            # "응시자격 및 우대사항" speaks for both boxes, so neither is searched for again.
+            shared = field == "qualification_text" and "우대" in raw and not value
+            if shared:
+                texts.setdefault("preference_text", [])
+            marker, order, inline, run = kind, number, bool(value), 0
+            if field and value:
+                if field == "evaluation_text":
+                    # "면접전형:" or "평가항목:" is part of what the line says.
+                    value = re.sub(r"^#{1,6}\s*", "", _clean_text(raw))
+                put(field, [value])
+            continue
+        if not field:
+            if field is not None:
+                texts.setdefault("", []).append(_clean_text(raw))
+            continue
+        low = bool(_NOTICE_LOW_MARKER_RE.match(raw))
+        if kind == "number" and number in {1, run + 1}:
+            run = number
+        elif kind and kind == marker and (
+            number == order + 1 if number else (inline or not low) and (kind != "#" or len(raw) <= 30)
+        ):
+            # The next heading at the same level has a name we do not know.
+            field = ""
+            continue
+        elif kind == "#" and marker and len(raw) <= 25:
+            field = ""
+            continue
+        elif kind and marker and _notice_rank(kind) < _notice_rank(marker):
+            field = ""  # a heading above the one that opened this box
+            continue
+        if text := _clean_text(raw):
+            put(field, [text])
+    return texts
+
+
+def _notice_section_ends(line: str, field: str) -> bool:
+    if title := re.match(r"^\d{1,2}\s*\|[\s|]*([^|]{2,40})$", line):
+        line = f"# {title[1]}"  # "| 4 |  | 제출서류 |" drawn as a small table
+        if _notice_heading_parts(line) is None:
+            return True
+    parts = _notice_heading_parts(line)
+    return parts is not None and parts[0] != field
 
 
 def _looks_like_new_notice_section(line: str) -> bool:
@@ -6322,7 +6862,10 @@ def _looks_like_new_notice_section(line: str) -> bool:
     return key in {_norm(x) for x in headings}
 
 
-def _extract_notice_windows(markdown: str, aliases: tuple[str, ...], max_lines: int = 9, max_chars: int = 2200) -> list[str]:
+def _extract_notice_windows(
+    markdown: str, field: str, max_lines: int = 9, max_chars: int = 2200
+) -> list[str]:
+    aliases = _NOTICE_REVIEW_ALIASES[field]
     lines = [_clean_text(line) for line in str(markdown or "").splitlines()]
     lines = [line for line in lines if line]
     out: list[str] = []
@@ -6335,6 +6878,8 @@ def _extract_notice_windows(markdown: str, aliases: tuple[str, ...], max_lines: 
         window: list[str] = [line]
         for next_line in lines[idx + 1 : idx + max_lines]:
             if _looks_like_new_notice_section(next_line) and len(window) > 1:
+                break
+            if _notice_section_ends(next_line, field):
                 break
             window.append(next_line)
         value = "\n".join(window)
@@ -6382,10 +6927,17 @@ def _extract_interview_notice_windows(markdown: str, max_chars: int = 1800) -> l
         if not _looks_like_interview_section_start(line):
             continue
         window: list[str] = [line]
+        kind, number = _notice_marker(line)
         for next_line in lines[idx + 1 :]:
             if _looks_like_new_notice_section(next_line) and len(window) > 1:
                 break
             if _looks_like_interview_section_start(next_line) and len(window) > 1:
+                break
+            if number and _notice_marker(next_line) == (kind, number + 1):
+                break  # "다. 면접전형" ends at "라. 최종합격자 발표"
+            if _INTERVIEW_SCHEDULE_RE.search(next_line) and not _INTERVIEW_CRITERIA_RE.search(next_line):
+                continue
+            if _notice_section_ends(next_line, "evaluation_text"):
                 break
             window.append(next_line)
             if len("\n".join(window)) >= max_chars:
@@ -6410,32 +6962,72 @@ def structure_job_notice(parsed: dict[str, Any], filename: str = "") -> dict[str
     jd_like = structure_job_description(parsed, filename=filename)
     provenance = _parser_provenance(parsed)
     fields = jd_like.get("fields", {}) if isinstance(jd_like.get("fields"), dict) else {}
+    units = _notice_units(markdown)
+    section_texts = _notice_section_texts(units)
+    headed = any(section_texts.get(name) for name in ("duty_text", "qualification_text", "preference_text"))
+    read = _norm("\n".join(line for lines in section_texts.values() for line in lines)) if headed else ""
 
-    duty_candidates = list(fields.get("duties") or []) + _extract_notice_windows(
-        markdown, _NOTICE_REVIEW_ALIASES["duty_text"]
+    def candidates(field: str, name: str) -> list[str]:
+        """Text under the notice's own headings; the looser readings only without it."""
+
+        items = section_texts.get(field) or [
+            item
+            for item in fields.get(name) or []
+            if " | " not in item and _norm(item) not in read and _notice_heading_parts(item) is None
+        ]
+        # Bullets and item numbers go; "※" stays because it marks a note.
+        return [
+            item if item.startswith("※") else _ITEM_MARKER_RE.sub("", _NOTICE_LOW_MARKER_RE.sub("", item))
+            for item in (re.sub(r"^#{1,6}\s*", "", _clean_text(item)) for item in items)
+        ] or ([] if headed else _extract_notice_windows(markdown, field))
+
+    duty_candidates = candidates("duty_text", "duties")
+    interview_rows = _notice_interview_rows(units)
+    row_keys = _norm("\n".join(interview_rows))
+    interview_windows = _extract_interview_notice_windows(markdown)
+
+    def unread_criteria(line: str) -> bool:
+        return bool(
+            _INTERVIEW_CRITERIA_RE.search(line)
+            and not _INTERVIEW_SCHEDULE_RE.search(line)
+            and _norm(line.rpartition(": ")[2]) not in row_keys
+        )
+
+    criteria = [
+        line for line in section_texts.get("evaluation_text") or [] if "면접" in line and unread_criteria(line)
+    ]
+    for window in interview_windows if interview_rows else []:
+        # "1차 면접" in a table and "2차 면접" in the text below it.
+        lines = [re.sub(r"^#{1,6}\s*", "", line) for line in window.splitlines()]
+        if "|" not in window and any(unread_criteria(line) for line in lines):
+            criteria.extend(lines)
+    evaluation_candidates = (
+        (interview_rows and interview_rows + criteria)
+        or [text for text in interview_windows if _INTERVIEW_CRITERIA_RE.search(text)]
+        or criteria
+        or interview_windows
+        or section_texts.get("evaluation_text")
+        or _extract_notice_windows(markdown, "evaluation_text")
     )
-    interview_candidates = _extract_interview_notice_windows(markdown)
-    evaluation_candidates = interview_candidates or _extract_notice_windows(
-        markdown, _NOTICE_REVIEW_ALIASES["evaluation_text"]
-    )
-    qualification_candidates = list(fields.get("qualifications") or []) + _extract_notice_windows(
-        markdown, _NOTICE_REVIEW_ALIASES["qualification_text"]
-    )
-    preference_candidates = list(fields.get("preferences") or []) + _extract_notice_windows(
-        markdown, _NOTICE_REVIEW_ALIASES["preference_text"]
-    )
+    qualification_candidates = candidates("qualification_text", "qualifications")
+    preference_candidates = candidates("preference_text", "preferences")
 
     def dedup_join(values: list[str], max_chars: int = 3000) -> str:
         out: list[str] = []
         seen: set[str] = set()
+        size = 0
         for value in values:
             text = _clean_text(value)
             key = _norm(text)
-            if not text or key in seen:
+            if not key or key in seen:
                 continue
+            size += len(text) + 1
+            if size > max_chars + 1:
+                # Half a sentence would read as a different condition.
+                return "\n".join(out) if out else text[:max_chars].strip()
             seen.add(key)
             out.append(text)
-        return "\n".join(out)[:max_chars].strip()
+        return "\n".join(out)
 
     return {
         "filename": filename,

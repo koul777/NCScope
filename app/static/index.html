@@ -289,6 +289,7 @@
             </div>
           </div>
           <div id="uploadRequirementsNote" class="upload-requirements-note">공고문과 직무기술서는 서로 같은 채용 직무의 자료여야 합니다. 둘 중 하나라도 없으면 파일 업로드 방식의 질문 생성을 진행할 수 없습니다. PDF/HWP/HWPX/DOCX/TXT와 지원 문서를 담은 ZIP을 사용할 수 있습니다.</div>
+          <p class="upload-requirements-note">확정한 내용은 질문을 만들 때 OpenAI로 전송됩니다. 이름·연락처·주민등록번호 형식은 지우고 보내지만 모두 걸러지지는 않습니다. 개인정보나 비공개 내용이 있으면 먼저 지워 주세요.</p>
         </section>
 
         <section id="generationProviderCard" class="provider-card" aria-labelledby="generationProviderName" aria-describedby="generationProviderMessage" aria-busy="true">
@@ -368,8 +369,10 @@
             </div>
             <div id="alioSourceStatus" class="sub" role="status" aria-live="polite" style="margin-top:6px;">ALIO URL을 넣으면 공고문과 직무기술서를 찾아 기존 업로드·검토 흐름으로 가져옵니다.</div>
             <div id="alioSourceResults" style="display:none; margin-top:8px;">
-              <label for="alioPostingSelect">공고 1개 선택</label>
-              <select id="alioPostingSelect" class="dropdown" style="display:none;"></select>
+              <div id="alioPostingChoice" hidden>
+                <label for="alioPostingSelect">공고 1개 선택</label>
+                <select id="alioPostingSelect" class="dropdown"></select>
+              </div>
               <div id="alioAttachmentList" class="sub" style="display:grid; gap:6px; margin-top:6px;"></div>
             </div>
           </div>
@@ -562,9 +565,12 @@
               <span id="qIndicator" class="qnav-ind">0 / 0</span>
               <button id="btnNextQ" class="qnav-btn" type="button">다음</button>
             </div>
+            <div id="staleResultNotice" role="status" hidden>
+              <p class="upload-requirements-note">아래 질문은 자료나 조건을 바꾸기 전에 만든 결과입니다. 지금 고른 자료와 면접 형태로 만든 질문이 아니니, 필요하면 복사해 두고 새로 생성해 주세요.</p>
+            </div>
             <div class="question-text-toolbar">
               <span id="generatedQuestionsTextMeta" class="sub" style="margin:0;">질문 뽑기 결과 리스트</span>
-              <button id="btnCopyGeneratedQuestionsText" class="qnav-btn" type="button">목록 복사</button>
+              <button id="btnCopyGeneratedQuestionsText" class="qnav-btn" type="button" disabled>목록 복사</button>
             </div>
             <div id="questionList"></div>
             <textarea
@@ -651,6 +657,7 @@
     const btnInspectAlio = document.getElementById('btnInspectAlio');
     const alioSourceStatus = document.getElementById('alioSourceStatus');
     const alioSourceResults = document.getElementById('alioSourceResults');
+    const alioPostingChoice = document.getElementById('alioPostingChoice');
     const alioPostingSelect = document.getElementById('alioPostingSelect');
     const alioAttachmentList = document.getElementById('alioAttachmentList');
     const dutyText = document.getElementById('dutyText');
@@ -707,6 +714,7 @@
     let progressSlowState = null;
     let progressSlowAfterSeconds = 20;
     let currentQuestions = [];
+    let resultsStale = false;
     let questionHistory = [];
     let questionHistoryContext = '';
     let questionGenerationOffset = 0;
@@ -752,6 +760,8 @@
     });
     const DEFAULT_GENERATION_MAX_MAIN_QUESTIONS = 5;
     const MAX_QUESTION_HISTORY_ITEMS = 50;
+    // 서버는 300초 안에 답함. 파일 보내는 시간까지 더해 이만큼 지나면 끊긴 연결로 보고 단추를 풀어 줌.
+    const GENERATION_WAIT_LIMIT_MS = 420000;
     const QUESTION_PAGE_SIZE = 5;
     let questionListMode = 'preview';
     let questionTextCopyTimer = 0;
@@ -761,7 +771,8 @@
     }
 
     function prepareQuestionHistory(contextKey) {
-      const key = String(contextKey || '').trim();
+      // 문항 수만 바꾼 것은 같은 조건이라 앞 문항을 계속 피함.
+      const key = String(contextKey || '').trim().replace(/"(?:main|follow_up)_count":\d+/g, '');
       if (questionHistoryContext && key && questionHistoryContext !== key) {
         questionHistory = [];
         questionGenerationOffset = 0;
@@ -782,6 +793,14 @@
       questionHistory = merged.slice(-MAX_QUESTION_HISTORY_ITEMS);
     }
 
+    // 만든 질문은 지우지 않고, 자료나 조건이 바뀌었다는 사실만 결과 위에 알림.
+    function setResultsStale(stale) {
+      if (stale) inputRevision += 1;
+      resultsStale = stale && currentQuestions.length > 0;
+      document.getElementById('staleResultNotice').hidden = !resultsStale;
+    }
+    let inputRevision = 0;
+
     function currentQuestionTexts() {
       return questionHistory.slice(-MAX_QUESTION_HISTORY_ITEMS);
     }
@@ -792,15 +811,15 @@
       try {
         return JSON.parse(text);
       } catch {
-        return { detail: text.slice(0, 500) || `HTTP ${response.status}` };
+        return { detail: unreadableResponseText(response.status) };
       }
     }
 
     function apiErrorMessage(payload, fallback) {
       const detail = payload && payload.detail;
-      if (typeof detail === 'string' && detail.trim()) return detail.trim();
+      if (typeof detail === 'string' && detail.trim()) return koreanApiErrorText(detail);
       if (detail && typeof detail === 'object') {
-        const message = String(detail.message || detail.code || '').trim();
+        const message = koreanApiErrorText(detail.message || detail.code);
         const reference = String(detail.reference || '').trim();
         if (message && reference) return `${message} (참조: ${reference})`;
         if (message) return message;
@@ -891,8 +910,17 @@
       return null;
     }
 
+    // 서버는 확정한 직무기술서 내용에도 보완 텍스트와 같은 글자 수 한도를 적용함.
+    function reviewTextLimits() {
+      return [
+        ['직무기술서 수행업무', reviewDuties, UPLOAD_TEXT_FIELD_LIMITS.dutyText],
+        ['직무기술서 자격요건', reviewQualifications, UPLOAD_TEXT_FIELD_LIMITS.qualificationText],
+        ['직무기술서 우대사항', reviewPreferences, UPLOAD_TEXT_FIELD_LIMITS.preferenceText],
+      ];
+    }
+
     function textBoundaryIssue(mode = inputMode.value || 'upload') {
-      const candidates = mode === 'manual'
+      return firstTooLongText(mode === 'manual'
         ? [
           ['직접입력 공고문 텍스트', noticeText, MAX_NOTICE_TEXT_CHARS],
           ['직접입력 평가항목 텍스트', evalTextManual, UPLOAD_TEXT_FIELD_LIMITS.evalTextManual],
@@ -901,12 +929,16 @@
         : [
           ['확정 세분류', reviewNcsDetail, MAX_REVIEW_NCS_DETAIL_CHARS],
           ['확정 요구능력단위', reviewAbilityUnits, MAX_REVIEW_ABILITY_UNIT_CHARS],
+          ...reviewTextLimits(),
           ['담당업무 텍스트', dutyText, UPLOAD_TEXT_FIELD_LIMITS.dutyText],
           ['지원자격 텍스트', qualificationText, UPLOAD_TEXT_FIELD_LIMITS.qualificationText],
           ['우대사항 텍스트', preferenceText, UPLOAD_TEXT_FIELD_LIMITS.preferenceText],
           ['면접 평가항목 텍스트', evalText, UPLOAD_TEXT_FIELD_LIMITS.evalText],
           ['강점 텍스트', strengthsInput, MAX_STRENGTHS_CHARS],
-        ];
+        ]);
+    }
+
+    function firstTooLongText(candidates) {
       for (const [label, element, limit] of candidates) {
         if (!element) continue;
         const length = String(element.value || '').trim().length;
@@ -1218,6 +1250,8 @@
           {
           headers: { Accept: 'application/json' },
           cache: 'no-store',
+          // 응답이 없으면 생성 버튼과 새로고침이 함께 잠겨 있으므로 짧게 끊음.
+          signal: AbortSignal.timeout(20000),
           }
         );
         const payload = await readApiResponse(response);
@@ -1232,7 +1266,7 @@
         }
         nextStatus = payload;
       } catch (error) {
-        nextError = String(error?.message || error || '생성 엔진 상태 조회 실패');
+        nextError = thrownErrorText(error) || '생성 엔진 상태 조회 실패';
       }
       if (requestId !== generationProviderRequestId) return;
       generationProviderStatus = nextStatus;
@@ -1339,6 +1373,13 @@
 
     function generationCapacityBlockReason() {
       const state = renderQuestionPlanCapacity();
+      if (!state.requested && questionPlanRows.querySelector('.detail-plan-row')) {
+        return {
+          kind: 'capacity',
+          button: '질문을 만들 세분류를 선택해 주세요',
+          message: '선택한 세분류가 없거나 주질문 수가 0개입니다. 세분류를 선택하고 주질문 수를 1개 이상으로 적어 주세요.',
+        };
+      }
       if (!state.exceeded) return null;
       return {
         kind: 'capacity',
@@ -1347,18 +1388,20 @@
       };
     }
 
+    // 다른 세분류를 보고 돌아와도 직접 적은 문항 수가 남게, 화면에서 없어진 줄의 값도 기억함.
+    const questionPlanMemory = new Map();
+    const typedCount = input => (input?.dataset.touched ? Number(input.value || 0) : undefined);
+
     function renderQuestionPlanRows() {
       const details = currentQuestionPlanDetails();
-      const previous = new Map(
-        Array.from(questionPlanRows.querySelectorAll('.detail-plan-row')).map(row => [
-          normSclassLabel(row.dataset.detail || ''),
-          {
-            enabled: !!row.querySelector('.plan-enabled')?.checked,
-            main_count: Number(row.querySelector('.plan-main')?.value || 0),
-            follow_up_count: Number(row.querySelector('.plan-follow')?.value || 0),
-          },
-        ])
-      );
+      questionPlanRows.querySelectorAll('.detail-plan-row').forEach(row => questionPlanMemory.set(
+        normSclassLabel(row.dataset.detail || ''),
+        {
+          enabled: !!row.querySelector('.plan-enabled')?.checked,
+          main_count: typedCount(row.querySelector('.plan-main')),
+          follow_up_count: typedCount(row.querySelector('.plan-follow')),
+        },
+      ));
       const defaultMain = Math.max(1, Math.min(generationMaxMainQuestions(), Number(defaultMainCount?.value || 1)));
       const defaultFollow = Math.max(3, Math.min(5, Number(defaultFollowCount?.value || 3)));
       questionPlanRows.innerHTML = '';
@@ -1377,7 +1420,7 @@
       questionPlanHead.style.display = 'grid';
       const isManualMode = (inputMode.value || 'upload') === 'manual';
       details.forEach((detail, index) => {
-        const saved = previous.get(normSclassLabel(detail));
+        const saved = questionPlanMemory.get(normSclassLabel(detail));
         const row = document.createElement('div');
         row.className = 'detail-plan-row';
         row.dataset.detail = detail;
@@ -1397,7 +1440,8 @@
         main.type = 'number';
         main.min = '0';
         main.max = String(generationMaxMainQuestions());
-        main.value = String(saved ? saved.main_count : defaultMain);
+        main.value = String(saved?.main_count ?? defaultMain);
+        if (saved?.main_count !== undefined) main.dataset.touched = '1';
         main.className = 'plan-main';
         row.appendChild(main);
 
@@ -1405,7 +1449,8 @@
         follow.type = 'number';
         follow.min = '3';
         follow.max = '5';
-        follow.value = String(Math.max(3, Math.min(5, saved ? saved.follow_up_count : defaultFollow)));
+        follow.value = String(Math.max(3, Math.min(5, saved?.follow_up_count ?? defaultFollow)));
+        if (saved?.follow_up_count !== undefined) follow.dataset.touched = '1';
         follow.className = 'plan-follow';
         row.appendChild(follow);
 
@@ -1447,7 +1492,15 @@
       interviewMethodHelp.textContent = `${method}: ${guide} 공통 면접 기본원칙과 선택한 면접기법의 지침이 AI 작성에만 반영되며 통과·탈락 규칙으로 쓰이지 않습니다.`;
     }
 
+    function nextQuestionButtonText(count) {
+      return count > 1 ? `같은 조건으로 다른 질문 ${count}개 생성` : '같은 조건으로 다른 질문 1개 생성';
+    }
+
     function refreshRunButtonState() {
+      if (questionGenerationInFlight || pendingQuestionReviewCount > 0 || jdParsing || noticeParsing) {
+        syncGenerationButtonState();
+        return;
+      }
       const mode = inputMode.value || 'upload';
       const isUpload = mode !== 'manual';
       btn.style.display = 'block';
@@ -1473,12 +1526,13 @@
         return;
       }
       const requestedMainCount = Math.max(1, questionPlanCapacityState().requested || 1);
+      const continuing = currentQuestions.length > 0 && !resultsStale;
       if (!isUpload) {
         btn.disabled = false;
-        btn.textContent = currentQuestions.length
-          ? '같은 조건으로 다른 질문 1개 생성'
+        btn.textContent = continuing
+          ? nextQuestionButtonText(requestedMainCount)
           : `면접 질문 ${requestedMainCount}개 생성`;
-        runHint.textContent = currentQuestions.length
+        runHint.textContent = continuing
           ? '현재 문항을 회피 이력에 포함해 겹치지 않는 다음 문항을 생성합니다.'
           : '직접 입력한 공고문 텍스트와 선택한 NCS 코드 1개로 질문을 생성합니다.';
         return;
@@ -1510,10 +1564,10 @@
         return;
       }
       btn.disabled = false;
-      btn.textContent = currentQuestions.length
-        ? '같은 조건으로 다른 질문 1개 생성'
+      btn.textContent = continuing
+        ? nextQuestionButtonText(requestedMainCount)
         : `NCS KSA 기반 면접 질문 ${requestedMainCount}개 생성`;
-      runHint.textContent = currentQuestions.length
+      runHint.textContent = continuing
         ? '현재 문항을 회피 이력에 포함해 같은 세분류·면접 형태의 다음 문항을 생성합니다.'
         : '실행 가능: 공고문 맥락, 확정 NCS 세분류 1개, 면접 형태 1개를 반영해 생성합니다.';
     }
@@ -1634,33 +1688,168 @@
       }
     }
 
-    function readableApiError(text) {
-      const rawText = String(text || '').trim();
-      if (!rawText) return '서버 응답이 비어 있습니다.';
-      try {
-        const parsed = JSON.parse(rawText);
-        const detail = parsed.detail ?? parsed.message ?? parsed.error;
-        if (typeof detail === 'string') return detail;
-        if (detail) return JSON.stringify(detail);
-        return JSON.stringify(parsed);
-      } catch {
-        return rawText;
-      }
+    const API_ERROR_CODE_MESSAGES = Object.freeze({
+      document_parsing_not_configured: '문서 분석 기능이 설정되지 않았습니다. 관리자에게 문의하거나 텍스트를 직접 입력해 주세요.',
+      parsed_document_response_too_large: '문서에서 읽은 내용이 너무 많습니다. 해당 직무 부분만 남긴 파일로 다시 올려 주세요.',
+      document_parse_concurrency_limit_reached: '다른 문서를 분석하고 있습니다. 잠시 뒤 다시 시도해 주세요.',
+      document_parse_deadline_exhausted: '문서 분석 시간이 초과되었습니다. 해당 직무 부분만 남긴 파일로 다시 시도해 주세요.',
+      document_structure_limit_exceeded: '문서의 표나 줄이 너무 많아 분석하지 못했습니다. 해당 직무 부분만 남긴 파일로 다시 올려 주세요.',
+      review_session_signing_not_configured: '검토 결과를 확인하는 서버 설정이 빠져 있습니다. 관리자에게 문의해 주세요.',
+      ncs_detail_term_limit_exceeded: '세분류는 한 번에 40개까지 조회할 수 있습니다.',
+      generation_input_capacity_exceeded: '입력한 글이 질문 생성에 쓸 수 있는 길이를 넘었습니다. 내용을 줄여 다시 시도해 주세요.',
+    });
+    const API_ERROR_TEXT_MESSAGES = Object.freeze([
+      [/archive contents exceed/i, 'ZIP 안의 문서를 모두 풀면 허용 크기를 넘습니다. 필요한 문서만 골라 다시 올려 주세요.'],
+      [/request body exceeds/i, '보낸 내용이 서버 허용 용량을 넘었습니다. 파일이나 글을 줄여 다시 시도해 주세요.'],
+      [/generation input limit/i, '입력한 글이 질문 생성에 쓸 수 있는 길이를 넘었습니다. 내용을 줄여 다시 시도해 주세요.'],
+      [/exceeds MAX_UPLOAD_MB|exceeds the \d+ MiB/i, '파일이 허용 크기를 넘었습니다. 용량을 줄여 다시 올려 주세요.'],
+      [/\bis empty\b/i, '파일에 내용이 없습니다. 원본 파일을 열어 확인한 뒤 다시 올려 주세요.'],
+      [/ZIP contains too many|ZIP directory is too large/i, 'ZIP 안에 파일이 너무 많습니다. 필요한 문서만 골라 다시 올려 주세요.'],
+      [/ZIP contains no parseable/i, 'ZIP 안에 읽을 수 있는 문서가 없습니다. PDF·HWP·HWPX·DOCX·TXT 파일을 넣어 주세요.'],
+      [/not a readable ZIP|ZIP directory is invalid/i, 'ZIP 파일이 손상되어 열 수 없습니다. 압축을 다시 만들어 올려 주세요.'],
+      [/review[_ ]session.*(expired|unknown|invalid)/i, '문서를 검토한 지 오래되어 확인 정보가 만료되었습니다. 파일을 다시 선택해 분석과 확정을 해 주세요.'],
+      [/review[_ ]session.*(does not match|required)|document\.markdown/i, '검토한 문서와 지금 선택한 파일이 다릅니다. 파일을 다시 선택해 분석과 확정을 해 주세요.'],
+      [/could not be parsed|no readable text/i, '파일 내용을 읽지 못했습니다. PDF·HWP·HWPX·DOCX·TXT 파일인지, 암호가 걸리거나 손상되지 않았는지 확인해 주세요.'],
+      [/NCS_MCP|NCS KSA/i, '공식 NCS 자료를 조회하지 못해 질문을 만들지 않았습니다. 잠시 뒤 다시 시도하고, 계속되면 관리자에게 문의해 주세요.'],
+      [/rate limit|concurrency limit/i, '요청이 몰려 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.'],
+      [/review_confirmed|Human-reviewed/i, '문서 내용을 검토하고 확정한 뒤 질문을 생성해 주세요.'],
+      [/review_json/i, '검토한 내용을 서버가 읽지 못했습니다. 파일을 다시 선택해 분석과 확정을 해 주세요.'],
+      [/question_plan_json/i, '세분류별 질문 수를 서버가 읽지 못했습니다. 질문 수를 다시 정해 주세요.'],
+      [/notice_file is required/i, '검토한 공고문 파일이 함께 오지 않았습니다. 공고문을 다시 선택해 주세요.'],
+      [/notice_text is required/i, '공고 내용을 입력해 주세요.'],
+      [/selected_ncs|ncs_code|ncsLclasCd/i, 'NCS 능력단위를 목록에서 다시 선택해 주세요.'],
+      [/at most 40 NCS/i, '세분류는 한 번에 40개까지 조회할 수 있습니다.'],
+      [/only \.pdf or \.txt/i, 'PDF나 TXT 파일만 올릴 수 있습니다.'],
+      [/\burl is required/i, '가져올 공고 주소를 입력해 주세요.'],
+      [/active review changed/i, '검토 기록이 그사이 바뀌었습니다. 화면을 새로 고친 뒤 다시 저장해 주세요.'],
+      [/no active review/i, '되돌릴 검토 기록이 없습니다.'],
+      [/quality (run|review) not found|review[ _]token|question_(hash|text|artifact)/i, '이 질문의 검토 정보를 찾지 못했습니다. 질문을 다시 생성한 뒤 기록해 주세요.'],
+      [/admin/i, '관리자만 쓸 수 있는 기능입니다.'],
+      [/local workstation/i, '이 생성 엔진은 서버를 실행한 PC에서만 쓸 수 있습니다.'],
+      [/question generation failed/i, '질문을 만들지 못했습니다. 잠시 뒤 다시 시도하고, 계속되면 관리자에게 문의해 주세요.'],
+      [/^(evaluation_runtime|parser_execution)_/, '서버 상태를 확인하지 못해 작업을 멈췄습니다. 관리자에게 서버를 다시 시작해 달라고 요청해 주세요.'],
+    ]);
+    // 한국어 안내에 섞인 요청 칸 이름. 같은 안내를 프로그램도 읽어 서버 글은 그대로 두고 화면에서만 바꿈.
+    const API_FIELD_NAMES = Object.freeze([
+      [/generation_provider는 'openai_api'만 지원합니다/, '이 화면에서는 OpenAI API로만 질문을 만들 수 있습니다'],
+    ]);
+    const API_ERROR_UNKNOWN_TEXT = '요청을 처리하지 못했습니다. 화면을 새로 고친 뒤 다시 시도하고, 계속되면 관리자에게 문의해 주세요.';
+
+    function koreanApiErrorText(value) {
+      const text = String(value || '').trim();
+      if (!text) return text;
+      if (/[가-힣]/.test(text)) return API_FIELD_NAMES.reduce((said, [pattern, name]) => said.replace(pattern, name), text);
+      if (API_ERROR_CODE_MESSAGES[text]) return API_ERROR_CODE_MESSAGES[text];
+      const known = API_ERROR_TEXT_MESSAGES.find(([pattern]) => pattern.test(text));
+      if (known) return known[1];
+      // 담당자에게는 할 일을 알리고, 영어 원문은 관리자가 볼 수 있게 콘솔에만 남김.
+      console.warn('번역하지 않은 서버 안내:', text);
+      return API_ERROR_UNKNOWN_TEXT;
     }
 
-    function mergeTextareaValue(el, incoming) {
-      if (!el) return;
-      const text = String(incoming || '').trim();
-      if (!text) return;
-      const current = String(el.value || '').trim();
-      if (!current) {
-        el.value = text;
-        return;
+    // fetch가 연결에 실패하면 브라우저가 영어 문구를 던짐. 담당자가 할 일을 알 수 있는 말로 바꿈.
+    function thrownErrorText(error) {
+      if (error?.name === 'TimeoutError') {
+        return '서버 응답이 너무 늦어 요청을 멈췄습니다. 잠시 뒤 다시 시도해 주세요.';
       }
-      const currentKey = current.replace(/\s+/g, '');
-      const textKey = text.replace(/\s+/g, '');
-      if (currentKey.includes(textKey) || textKey.includes(currentKey)) return;
-      el.value = `${current}\n${text}`;
+      const message = String(error?.message || error || '');
+      if (/failed to fetch|networkerror|network error|load failed/i.test(message)) {
+        return '서버와 연결되지 않았습니다. 인터넷 연결과 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.';
+      }
+      return koreanApiErrorText(message);
+    }
+
+    // 배포 환경의 앞단은 JSON이 아닌 오류 화면을 돌려줌. 그 글을 그대로 보이지 않고 상태 번호로 안내함.
+    function unreadableResponseText(status) {
+      if (status === 413) return '보낸 파일이 서버 허용 용량을 넘었습니다. 파일 용량을 줄여 다시 시도해 주세요.';
+      if ([502, 503, 504].includes(status)) return '서버가 제한 시간 안에 끝내지 못했습니다. 질문 수를 줄이거나 잠시 뒤 다시 시도해 주세요.';
+      return '서버가 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+    }
+
+    function readableApiError(text, status = 0) {
+      const rawText = String(text || '').trim();
+      if (!rawText) return '서버 응답이 비어 있습니다.';
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return unreadableResponseText(status);
+      }
+      const detail = parsed?.detail ?? parsed?.message ?? parsed?.error;
+      return apiErrorMessage({ detail }, '서버가 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.');
+    }
+
+    // 보완 텍스트 칸에 문서가 넣은 줄을 문서별로 기억함. 다른 파일로 바꾸면 앞 파일이 넣은 줄만 지움.
+    const documentTextLines = { jd: new Map(), notice: new Map() };
+
+    function textLines(value) {
+      return String(value || '').split(/\n+/).map(line => line.trim()).filter(Boolean);
+    }
+
+    function textLineKey(line) {
+      return String(line || '').replace(/\s+/g, '');
+    }
+
+    // 사람이 적은 줄. 문서에 같은 줄이나 더 긴 줄이 있어도 지우거나 바꾸지 않음.
+    const typedTextLines = new Map();
+
+    function typedLineKeys(el) {
+      const known = typedTextLines.get(el) || new Set();
+      const fromDocuments = new Set(
+        Object.values(documentTextLines).flatMap(lines => lines.get(el) || []).map(textLineKey)
+      );
+      const typed = new Set(textLines(el.value).map(textLineKey).filter(key => known.has(key) || !fromDocuments.has(key)));
+      typedTextLines.set(el, typed);
+      return typed;
+    }
+
+    function mergeTextareaValue(el, incoming, source = '') {
+      if (!el) return;
+      const added = textLines(incoming);
+      if (!added.length) return;
+      const typed = typedLineKeys(el);
+      if (source) documentTextLines[source].set(el, added);
+      const merged = textLines(el.value);
+      const keys = merged.map(textLineKey);
+      added.forEach((line) => {
+        const key = textLineKey(line);
+        if (keys.some(row => row.includes(key))) return;
+        const shorter = keys.findIndex(row => key.includes(row) && !typed.has(row));
+        const at = shorter >= 0 ? shorter : merged.length;
+        merged[at] = line;
+        keys[at] = key;
+      });
+      el.value = merged.join('\n');
+    }
+
+    function clearDocumentText(source) {
+      const other = documentTextLines[source === 'jd' ? 'notice' : 'jd'];
+      documentTextLines[source].forEach((added, el) => {
+        const typed = typedLineKeys(el);
+        const removed = new Set(added.map(textLineKey).filter(key => !typed.has(key)));
+        el.value = textLines(el.value).filter(line => !removed.has(textLineKey(line))).join('\n');
+        mergeTextareaValue(el, (other.get(el) || []).join('\n'));
+      });
+      documentTextLines[source].clear();
+    }
+
+    // 검토 칸에서 고친 줄만 보완 텍스트로 옮김. 보완 텍스트에서 따로 지운 줄은 되살리지 않음.
+    function syncDocumentText(el, nextValue, source) {
+      const before = documentTextLines[source].get(el) || [];
+      const next = textLines(nextValue);
+      const beforeKeys = new Set(before.map(textLineKey));
+      const nextKeys = new Set(next.map(textLineKey));
+      const typed = typedLineKeys(el);
+      const gone = new Set([...beforeKeys].filter(key => !nextKeys.has(key) && !typed.has(key)));
+      const added = next.filter(line => !beforeKeys.has(textLineKey(line)));
+      if (!gone.size && !added.length) return false;
+      const previous = el.value;
+      const other = documentTextLines[source === 'jd' ? 'notice' : 'jd'].get(el) || [];
+      el.value = textLines(el.value).filter(line => !gone.has(textLineKey(line))).join('\n');
+      mergeTextareaValue(el, other.filter(line => gone.has(textLineKey(line))).join('\n'));
+      mergeTextareaValue(el, added.join('\n'));
+      documentTextLines[source].set(el, next);
+      return el.value !== previous;
     }
 
     function reviewedConvergenceSuggestions(fields) {
@@ -2036,8 +2225,19 @@
       };
     }
 
+    // AbortSignal.any가 없는 옛 브라우저에서는 시간 제한 없이 끊기만 함.
+    function requestSignal(controller, limitMs) {
+      return AbortSignal.any
+        ? AbortSignal.any([controller.signal, AbortSignal.timeout(limitMs)])
+        : controller.signal;
+    }
+
+    let reviewAbilityAbort = null;
+
     async function loadReviewedOfficialAbilityUnits(fields, detail) {
       const requestId = ++reviewAbilityRequestId;
+      reviewAbilityAbort?.abort();
+      reviewAbilityAbort = new AbortController();
       const reviewedDetail = String(detail || '').trim();
       const extractedNames = abilityUnitsForReviewedDetail(fields, reviewedDetail);
       if (!reviewOfficialAbilityUnits || !reviewOfficialAbilityUnitsStatus) return;
@@ -2052,7 +2252,8 @@
       reviewOfficialAbilityUnitsStatus.textContent = '선택한 세분류의 공식 능력단위를 불러오는 중...';
       try {
         const q = encodeURIComponent(reviewedDetail);
-        const response = await fetch(`/api/ncs/units/options?q=${q}&limit=500`);
+        const signal = requestSignal(reviewAbilityAbort, 120000);
+        const response = await fetch(`/api/ncs/units/options?q=${q}&limit=500`, { signal });
         const data = await readApiResponse(response);
         if (!response.ok) throw new Error(apiErrorMessage(data, '공식 능력단위 조회 실패'));
         if (requestId !== reviewAbilityRequestId) return;
@@ -2088,7 +2289,7 @@
         if (requestId !== reviewAbilityRequestId) return;
         reviewOfficialAbilityUnits.replaceChildren();
         reviewOfficialAbilityUnits.disabled = true;
-        reviewOfficialAbilityUnitsStatus.textContent = `능력단위 목록 조회 보류: ${String(error?.message || error)} 세분류 확정은 계속할 수 있습니다.`;
+        reviewOfficialAbilityUnitsStatus.textContent = `능력단위 목록 조회 보류: ${thrownErrorText(error)} 세분류 확정은 계속할 수 있습니다.`;
       }
     }
 
@@ -2212,6 +2413,7 @@
       reviewPreferences.value = '';
       reviewAbilityUnits.value = '';
       reviewAbilityRequestId += 1;
+      reviewAbilityAbort?.abort();
       if (reviewOfficialAbilityUnits) {
         reviewOfficialAbilityUnits.replaceChildren();
         reviewOfficialAbilityUnits.disabled = true;
@@ -2248,6 +2450,7 @@
 
     function markNoticeReviewDirty(reason = '') {
       noticeReviewConfirmed = false;
+      setResultsStale(true);
       setNoticeConfirmButtons('공고문·보완 텍스트 검토·적용', '#005bac');
       if (noticeApplyHint) {
         noticeApplyHint.textContent = reason || '위 텍스트를 질문 생성에 포함하려면 적용 버튼을 누르세요. 적용하지 않은 공고문/보완 텍스트는 최종 생성 요청에서 제외됩니다.';
@@ -2283,9 +2486,9 @@
         const jdQualifications = (reviewQualifications.value || '').trim();
         const jdPreferences = (reviewPreferences.value || '').trim();
         if (jdDuties || jdQualifications || jdPreferences) {
-          mergeTextareaValue(dutyText, jdDuties);
-          mergeTextareaValue(qualificationText, jdQualifications);
-          mergeTextareaValue(preferenceText, jdPreferences);
+          mergeTextareaValue(dutyText, jdDuties, 'jd');
+          mergeTextareaValue(qualificationText, jdQualifications, 'jd');
+          mergeTextareaValue(preferenceText, jdPreferences, 'jd');
           noticeReviewStatus.textContent = '공고문 추출값이 없어 직무기술서의 업무·자격·우대사항을 보완 텍스트로 적용했습니다.';
         } else {
           noticeReviewStatus.textContent = '추출된 핵심 텍스트가 없어 업로드한 공고문 원문만 적용했습니다.';
@@ -2332,7 +2535,17 @@
       return labels[parser] || '문서 파서';
     }
 
+    let jdParseRequestId = 0;
+    let noticeParseRequestId = 0;
+    // 파일을 바꾸거나 지우면 앞 분석 요청을 끊음. 브라우저가 한 서버에 동시에 여는 연결 수가 적어 남은 요청이 다음 요청을 막음.
+    let jdParseAbort = null;
+    let noticeParseAbort = null;
+    let alioInspectAbort = null;
+
     async function parseJdForReview(file) {
+      const requestId = ++jdParseRequestId;
+      jdParseAbort?.abort();
+      jdParseAbort = new AbortController();
       jdReviewBlock.style.display = 'block';
       jdReviewStatus.textContent = '문서 분석 중...';
       reviewConfirmed = false;
@@ -2345,6 +2558,7 @@
       btn.textContent = '직무기술서 분석 중...';
       runHint.textContent = '문서 파서가 직무기술서에서 세분류 후보와 검토 텍스트를 추출하고 있습니다.';
       clearJdReviewExtractedFields();
+      clearDocumentText('jd');
       errorBox.style.display = 'none';
       showRawText(`직무기술서 파싱 시작: ${file.name}`);
       startProgress(PARSE_PROGRESS_STEPS, {
@@ -2355,9 +2569,11 @@
       try {
         const fd = new FormData();
         fd.append('jd_file', file);
-        const res = await fetch('/api/jd/parse-review', { method: 'POST', body: fd });
+        const signal = requestSignal(jdParseAbort, 300000);
+        const res = await fetch('/api/jd/parse-review', { method: 'POST', body: fd, signal });
         const text = await res.text();
-        if (!res.ok) throw new Error(readableApiError(text));
+        if (requestId !== jdParseRequestId) return;
+        if (!res.ok) throw new Error(readableApiError(text, res.status));
         const data = JSON.parse(text);
         const fields = data.fields || {};
         renderNcsMappingNotice(fields);
@@ -2381,9 +2597,9 @@
           reviewNcsDetail.value,
         ).join('\n');
         renderAbilityCoordinateEvidence(fields, reviewNcsDetail.value);
-        mergeTextareaValue(dutyText, (fields.duties || []).join('\n'));
-        mergeTextareaValue(qualificationText, (fields.qualifications || []).join('\n'));
-        mergeTextareaValue(preferenceText, (fields.preferences || []).join('\n'));
+        mergeTextareaValue(dutyText, (fields.duties || []).join('\n'), 'jd');
+        mergeTextareaValue(qualificationText, (fields.qualifications || []).join('\n'), 'jd');
+        mergeTextareaValue(preferenceText, (fields.preferences || []).join('\n'), 'jd');
         markNoticeReviewDirty('직무기술서에서 가져온 보완 텍스트가 있습니다. 질문 생성에 포함하려면 아래 적용 버튼을 누르세요.');
         jdReviewPayload = data;
         jdReviewPayload.fields = jdReviewPayload.fields || {};
@@ -2391,6 +2607,7 @@
           ? [...fields.ability_units]
           : [];
         await loadReviewedOfficialAbilityUnits(fields, reviewNcsDetail.value);
+        if (requestId !== jdParseRequestId) return;
         renderQuestionPlanRows();
         const detailCount = reviewedCandidates.length;
         const suggestionCount = reviewSuggestions.length;
@@ -2422,7 +2639,8 @@
         stopProgress('파싱 완료', '자동 추출 결과를 검토하고 세분류를 확정하세요.');
         updateWorkflowMenu();
       } catch (e) {
-        const msg = String(e.message || e);
+        if (requestId !== jdParseRequestId) return;
+        const msg = thrownErrorText(e);
         clearJdReviewExtractedFields();
         renderNcsMappingNotice({}, true);
         jdReviewStatus.textContent = '자동 파싱 실패 · 파일 형식과 내용을 확인하세요';
@@ -2433,22 +2651,29 @@
         console.warn('직무기술서 검토 파싱 실패:', e);
         updateWorkflowMenu();
       } finally {
-        jdParsing = false;
-        btn.disabled = false;
-        if (!jdReviewPayload) {
-          btnConfirmReview.disabled = false;
-          btnConfirmReview.textContent = '다시 분석';
-          btnConfirmReview.style.background = '#b7791f';
+        if (requestId === jdParseRequestId) {
+          jdParsing = false;
+          resumeProgressForOtherParse();
+          btn.disabled = false;
+          if (!jdReviewPayload) {
+            btnConfirmReview.disabled = false;
+            btnConfirmReview.textContent = '다시 분석';
+            btnConfirmReview.style.background = '#b7791f';
+          }
+          refreshRunButtonState();
         }
-        refreshRunButtonState();
       }
     }
 
     async function parseNoticeForReview(file) {
+      const requestId = ++noticeParseRequestId;
+      noticeParseAbort?.abort();
+      noticeParseAbort = new AbortController();
       noticeReviewBlock.style.display = 'block';
       noticeReviewStatus.textContent = '공고문 분석 중...';
       noticeReviewConfirmed = false;
       noticeReviewPayload = null;
+      clearDocumentText('notice');
       noticeParsing = true;
       syncGenerationButtonState();
       setNoticeConfirmButtons('공고문 분석 중...', '#64748b', true);
@@ -2463,16 +2688,18 @@
       try {
         const fd = new FormData();
         fd.append('notice_file', file);
-        const res = await fetch('/api/notice/parse-review', { method: 'POST', body: fd });
+        const signal = requestSignal(noticeParseAbort, 300000);
+        const res = await fetch('/api/notice/parse-review', { method: 'POST', body: fd, signal });
         const text = await res.text();
-        if (!res.ok) throw new Error(readableApiError(text));
+        if (requestId !== noticeParseRequestId) return;
+        if (!res.ok) throw new Error(readableApiError(text, res.status));
         const data = JSON.parse(text);
         noticeReviewPayload = data;
         const fields = data.fields || {};
-        mergeTextareaValue(dutyText, fields.duty_text);
-        mergeTextareaValue(qualificationText, fields.qualification_text);
-        mergeTextareaValue(preferenceText, fields.preference_text);
-        mergeTextareaValue(evalText, fields.evaluation_text);
+        mergeTextareaValue(dutyText, fields.duty_text, 'notice');
+        mergeTextareaValue(qualificationText, fields.qualification_text, 'notice');
+        mergeTextareaValue(preferenceText, fields.preference_text, 'notice');
+        mergeTextareaValue(evalText, fields.evaluation_text, 'notice');
         const parserLabel = documentParserLabel(data);
         noticeReviewStatus.textContent = (fields.duty_text || fields.qualification_text || fields.preference_text || fields.evaluation_text)
           ? `${parserLabel} 분석 완료 · 검토 필요`
@@ -2494,8 +2721,9 @@
         }, null, 2));
         stopProgress('파싱 완료', '공고문 핵심 텍스트를 확인하고 필요하면 수정하세요.');
       } catch (e) {
+        if (requestId !== noticeParseRequestId) return;
         noticeReviewPayload = null;
-        const msg = String(e.message || e);
+        const msg = thrownErrorText(e);
         noticeReviewStatus.textContent = '자동 추출 실패 · 직접 입력 가능';
         errorBox.style.display = 'block';
         errorBox.textContent = `공고문 파싱 오류: ${msg}`;
@@ -2503,22 +2731,24 @@
         stopProgress('파싱 실패', '공고문 파일을 다시 선택하거나 핵심 텍스트를 직접 입력해 주세요.');
         console.warn('공고문 검토 파싱 실패:', e);
       } finally {
-        noticeParsing = false;
-        setNoticeConfirmButtons(
-          hasNoticeSupplementText() ? '공고문·보완 텍스트 검토·적용' : '공고문 원문 확인·적용',
-          '#005bac'
-        );
-        if (!((dutyText.value || '').trim() || (qualificationText.value || '').trim() || (preferenceText.value || '').trim() || (evalText.value || '').trim())) {
-          if (noticeApplyHint) noticeApplyHint.textContent = '추출된 핵심 텍스트가 없습니다. 업로드한 공고문 원문을 확인하고 필요하면 직접 입력한 뒤 적용하세요.';
+        if (requestId === noticeParseRequestId) {
+          noticeParsing = false;
+          resumeProgressForOtherParse();
+          setNoticeConfirmButtons(
+            hasNoticeSupplementText() ? '공고문·보완 텍스트 검토·적용' : '공고문 원문 확인·적용',
+            '#005bac'
+          );
+          if (!((dutyText.value || '').trim() || (qualificationText.value || '').trim() || (preferenceText.value || '').trim() || (evalText.value || '').trim())) {
+            if (noticeApplyHint) noticeApplyHint.textContent = '추출된 핵심 텍스트가 없습니다. 업로드한 공고문 원문을 확인하고 필요하면 직접 입력한 뒤 적용하세요.';
+          }
+          syncGenerationButtonState();
+          updateWorkflowMenu();
         }
-        syncGenerationButtonState();
-        updateWorkflowMenu();
       }
     }
 
     function renderAlioAttachments(data) {
       alioSourceResults.style.display = 'block';
-      alioPostingSelect.style.display = 'none';
       alioAttachmentList.replaceChildren();
       const attachments = Array.isArray(data?.attachments) ? data.attachments : [];
       if (!attachments.length) {
@@ -2547,7 +2777,7 @@
             if (primaryNotice) await importAlioAttachment(primaryNotice);
             alioSourceStatus.textContent = '가져오기 완료 · 자동 추출 결과와 세분류 후보를 확인해 주세요.';
           } catch (error) {
-            alioSourceStatus.textContent = `ALIO 파일 가져오기 실패: ${String(error.message || error)}`;
+            alioSourceStatus.textContent = `ALIO 파일 가져오기 실패: ${thrownErrorText(error)}`;
           } finally {
             autoButton.disabled = false;
           }
@@ -2581,7 +2811,7 @@
               await importAlioAttachment(item);
               alioSourceStatus.textContent = `${kindLabel} 가져오기 완료 · 추출 결과를 확인해 주세요.`;
             } catch (error) {
-              alioSourceStatus.textContent = `${kindLabel} 가져오기 실패: ${String(error.message || error)}`;
+              alioSourceStatus.textContent = `${kindLabel} 가져오기 실패: ${thrownErrorText(error)}`;
             } finally {
               importButton.disabled = false;
             }
@@ -2619,10 +2849,11 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: item.url || '', name: item.name || '' }),
+        signal: AbortSignal.timeout(120000),
       });
       if (!response.ok) {
         const text = await response.text();
-        throw new Error(readableApiError(text));
+        throw new Error(readableApiError(text, response.status));
       }
       const blob = await response.blob();
       const fallbackFilename = String(item.name || (kind === 'notice' ? '채용공고문' : '직무기술서')).trim();
@@ -2635,6 +2866,7 @@
       const transfer = new DataTransfer();
       transfer.items.add(file);
       input.files = transfer.files;
+      setResultsStale(true);
       refreshRequiredDocumentStatus();
       const boundary = uploadPayloadBoundaryState(kind === 'notice' ? 'notice' : 'jd', file);
       if (boundary) {
@@ -2654,12 +2886,25 @@
     async function inspectAlioUrl(url) {
       const value = String(url || '').trim();
       if (!value) throw new Error('ALIO 공고 URL을 입력해 주세요.');
-      const response = await fetch('/api/alio/attachments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: value }),
-      });
-      const text = await response.text();
+      alioInspectAbort?.abort();
+      const turn = alioInspectAbort = new AbortController();
+      // 앞 공고의 첨부가 새로 고른 공고의 것으로 보이지 않게 먼저 비움.
+      alioAttachmentList.replaceChildren();
+      alioSourceStatus.textContent = '공고의 첨부파일 목록을 확인하는 중...';
+      let response;
+      let text;
+      try {
+        response = await fetch('/api/alio/attachments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: value }),
+          signal: requestSignal(turn, 120000),
+        });
+        text = await response.text();
+      } catch (error) {
+        if (turn === alioInspectAbort) throw error;
+      }
+      if (turn !== alioInspectAbort) return null;
       let data = {};
       try { data = JSON.parse(text); } catch { throw new Error(text || 'ALIO 응답을 읽을 수 없습니다.'); }
       if (!response.ok) {
@@ -2669,7 +2914,7 @@
       const postings = Array.isArray(data.postings) ? data.postings : [];
       if (data.source_kind === 'posting_list' && postings.length) {
         alioSourceResults.style.display = 'block';
-        alioPostingSelect.style.display = 'block';
+        alioPostingChoice.hidden = false;
         alioPostingSelect.replaceChildren();
         postings.forEach((posting) => {
           const option = document.createElement('option');
@@ -2677,12 +2922,11 @@
           option.textContent = `${posting.title || '공고'}${posting.posting_id ? ` (${posting.posting_id})` : ''}`;
           alioPostingSelect.append(option);
         });
+        // 첫 공고를 읽지 못해도 목록에서 다른 공고를 고를 수 있어야 함.
         alioPostingSelect.onchange = () => inspectAlioUrl(alioPostingSelect.value).catch((error) => {
-          alioSourceStatus.textContent = `ALIO 상세 조회 실패: ${String(error.message || error)}`;
+          alioSourceStatus.textContent = `ALIO 상세 조회 실패: ${thrownErrorText(error)}`;
         });
-        alioSourceStatus.textContent = '공고 1개를 선택하면 첨부파일 목록을 조회합니다.';
-        alioAttachmentList.replaceChildren();
-        await inspectAlioUrl(alioPostingSelect.value);
+        await alioPostingSelect.onchange();
         return data;
       }
       renderAlioAttachments(data);
@@ -2694,12 +2938,12 @@
 
     btnInspectAlio.addEventListener('click', async () => {
       btnInspectAlio.disabled = true;
-      alioSourceStatus.textContent = 'ALIO 공고·첨부 메타데이터를 확인하는 중...';
+      alioPostingChoice.hidden = true;
       try {
         await inspectAlioUrl(alioUrl.value);
       } catch (error) {
         alioSourceResults.style.display = 'none';
-        alioSourceStatus.textContent = `ALIO 조회 실패: ${String(error.message || error)}`;
+        alioSourceStatus.textContent = `ALIO 조회 실패: ${thrownErrorText(error)}`;
       } finally {
         btnInspectAlio.disabled = false;
       }
@@ -2728,7 +2972,17 @@
       jdReviewPayload.fields.extracted_ability_units = reviewAbilityUnits.value.split(/\n+/).map(x => x.trim()).filter(Boolean);
       jdReviewPayload.fields.ability_units = selectedReviewedOfficialAbilityUnits();
       renderQuestionPlanRows();
-      const boundaryIssue = textBoundaryIssue();
+      // 검토 칸이 한도 안이면 보완 텍스트로 먼저 옮김. 한 곳만 줄여도 두 곳이 함께 줄어듦.
+      const reviewIssue = firstTooLongText(reviewTextLimits());
+      const moved = !reviewIssue && [
+        syncDocumentText(dutyText, reviewDuties.value, 'jd'),
+        syncDocumentText(qualificationText, reviewQualifications.value, 'jd'),
+        syncDocumentText(preferenceText, reviewPreferences.value, 'jd'),
+      ].some(Boolean);
+      if (moved) {
+        markNoticeReviewDirty('직무기술서에서 고친 내용을 아래 보완 텍스트에도 옮겼습니다. 확인하고 적용 버튼을 눌러 주세요.');
+      }
+      const boundaryIssue = reviewIssue || textBoundaryIssue();
       if (boundaryIssue) {
         jdReviewStatus.textContent = boundaryIssue.message;
         showClientBoundaryError(boundaryIssue);
@@ -2754,20 +3008,48 @@
     btnConfirmNoticeReview.addEventListener('click', applyNoticeReview);
     btnConfirmNoticeReviewBottom.addEventListener('click', applyNoticeReview);
 
+    // 파일을 지우거나 못 올린 경우: 진행 중인 분석도 무효로 하고, 그 파일에서 온 값만 지움.
+    function discardJdReview() {
+      jdParseRequestId += 1;
+      jdParseAbort?.abort();
+      jdParsing = false;
+      clearJdReviewExtractedFields();
+      clearDocumentText('jd');
+      jdReviewPayload = null;
+      reviewConfirmed = false;
+      stopProgress('파일 선택 취소');
+      resumeProgressForOtherParse();
+      syncGenerationButtonState();
+      updateWorkflowMenu();
+    }
+
+    function discardNoticeReview() {
+      noticeParseRequestId += 1;
+      noticeParseAbort?.abort();
+      noticeParsing = false;
+      clearDocumentText('notice');
+      noticeReviewPayload = null;
+      noticeReviewConfirmed = false;
+      setNoticeConfirmButtons('공고문·보완 텍스트 검토·적용', '#005bac');
+      stopProgress('파일 선택 취소');
+      resumeProgressForOtherParse();
+      syncGenerationButtonState();
+      updateWorkflowMenu();
+    }
+
     // 파일 선택 시 자동 추출
     document.getElementById('jdFile').addEventListener('change', e => {
       const file = e.target.files[0];
+      setResultsStale(true);
       refreshRequiredDocumentStatus();
       if (file) {
         const uploadBoundary = uploadPayloadBoundaryState('jd', file);
         if (uploadBoundary) {
           showClientBoundaryError(uploadBoundary);
           clearJdReviewExtractedFields();
-          jdReviewPayload = null;
-          reviewConfirmed = false;
           e.target.value = '';
           refreshRequiredDocumentStatus();
-          syncGenerationButtonState();
+          discardJdReview();
           return;
         }
         sclassBlock.style.display = 'none';
@@ -2777,34 +3059,27 @@
         jdReviewBlock.style.display = 'none';
         sclassItems = [];
         extractedSclassBase = [];
-        clearJdReviewExtractedFields();
-        jdReviewPayload = null;
-        reviewConfirmed = false;
-        syncGenerationButtonState();
-        updateWorkflowMenu();
+        discardJdReview();
       }
     });
 
     noticeFile.addEventListener('change', e => {
       const file = e.target.files[0];
+      setResultsStale(true);
       refreshRequiredDocumentStatus();
       if (file) {
         const uploadBoundary = uploadPayloadBoundaryState('notice', file);
         if (uploadBoundary) {
           showClientBoundaryError(uploadBoundary);
-          noticeReviewPayload = null;
           e.target.value = '';
           refreshRequiredDocumentStatus();
-          syncGenerationButtonState();
+          discardNoticeReview();
           return;
         }
         parseNoticeForReview(file);
       } else {
         noticeReviewBlock.style.display = 'none';
-        noticeReviewPayload = null;
-        noticeReviewConfirmed = false;
-        syncGenerationButtonState();
-        updateWorkflowMenu();
+        discardNoticeReview();
       }
     });
 
@@ -2841,8 +3116,20 @@
       generationApiKey.value = '';
       setApiKeyVisibility(false);
     });
-    reviewNcsDetail.addEventListener('change', async () => {
+    // 확정한 뒤 값을 바꾸면 확정을 풀고, 다시 누를 버튼도 원래 이름으로 되돌림.
+    function unconfirmJdReview(message = '') {
+      if (reviewConfirmed) {
+        btnConfirmReview.textContent = '추출 결과 검토·확정';
+        btnConfirmReview.style.background = '#0f766e';
+        if (message) jdReviewStatus.textContent = message;
+      }
       reviewConfirmed = false;
+      setResultsStale(true);
+      refreshRunButtonState();
+      updateWorkflowMenu();
+    }
+    reviewNcsDetail.addEventListener('change', async () => {
+      unconfirmJdReview('세분류를 바꿨습니다. 바꾼 세분류를 쓰려면 다시 확정해 주세요.');
       if (jdReviewPayload?.fields && reviewAbilityUnits) {
         reviewAbilityUnits.value = abilityUnitsForReviewedDetail(
           jdReviewPayload.fields,
@@ -2855,21 +3142,21 @@
       refreshRunButtonState();
       updateWorkflowMenu();
     });
-    reviewAbilityUnits?.addEventListener('input', () => {
-      reviewConfirmed = false;
-      refreshRunButtonState();
-      updateWorkflowMenu();
+    [reviewDuties, reviewQualifications, reviewPreferences].forEach((field) => {
+      field.addEventListener('input', () => {
+        if (reviewConfirmed) unconfirmJdReview('내용을 고쳤습니다. 고친 내용을 쓰려면 다시 확정해 주세요.');
+      });
     });
+    reviewAbilityUnits?.addEventListener('input', () => unconfirmJdReview());
     reviewOfficialAbilityUnits?.addEventListener('change', () => {
-      reviewConfirmed = false;
+      unconfirmJdReview('능력단위 선택을 바꿨습니다. 바꾼 선택을 쓰려면 다시 확정해 주세요.');
       const selectedCount = selectedReviewedOfficialAbilityUnits().length;
       reviewOfficialAbilityUnitsStatus.textContent = selectedCount
         ? `공식 능력단위 ${selectedCount}개 선택 · 검토 확정 후 해당 KSA만 사용합니다.`
         : '선택 없음 · 검토 확정 후 세분류 전체 범위에서 KSA를 조회합니다.';
-      refreshRunButtonState();
-      updateWorkflowMenu();
     });
     interviewMethodSelect?.addEventListener('change', () => {
+      setResultsStale(true);
       renderInterviewMethodGuide();
       refreshRunButtonState();
       updateWorkflowMenu();
@@ -2917,7 +3204,18 @@
         refreshRunButtonState();
       }
     });
+    // 칸에 적힌 수와 실제로 보내는 수를 같게 맞춤.
+    function clampCountInput(input, minimum, maximum, fallback) {
+      const typed = input.value === '' ? fallback : Math.round(Number(input.value));
+      input.value = String(Math.max(minimum, Math.min(maximum, Number.isFinite(typed) ? typed : fallback)));
+    }
+    defaultFollowCount.addEventListener('change', () => clampCountInput(defaultFollowCount, 3, 5, 3));
     questionPlanRows.addEventListener('change', (event) => {
+      if (event.target?.matches?.('.plan-main')) {
+        clampCountInput(event.target, 0, generationMaxMainQuestions(), Number(defaultMainCount.value) || 1);
+      } else if (event.target?.matches?.('.plan-follow')) {
+        clampCountInput(event.target, 3, 5, Number(defaultFollowCount.value) || 3);
+      }
       if (event.target && event.target.matches && event.target.matches('.plan-enabled, .plan-main')) {
         renderQuestionPlanCapacity();
         refreshRunButtonState();
@@ -3116,6 +3414,8 @@
         note: '외부 API/모델 지연으로 응답이 늦어지고 있습니다.',
       };
       progressSlowAfterSeconds = Math.max(10, Number(progressSlowState.afterSeconds) || 20);
+      if (progressHideTimer) clearTimeout(progressHideTimer);
+      progressHideTimer = null;
       progressWrap.style.display = 'block';
       progressWrap.setAttribute('aria-busy', 'true');
       progressIdx = 0;
@@ -3143,6 +3443,14 @@
       }, 200);
     }
 
+    let progressHideTimer = null;
+
+    // 두 문서를 함께 분석할 때 먼저 끝난 쪽이 진행 표시를 지우지 않게 남은 쪽을 이어서 보여 줌.
+    function resumeProgressForOtherParse() {
+      if (jdParsing) startProgress(PARSE_PROGRESS_STEPS, { label: '직무기술서 분석 중', note: '공고문 분석은 끝났고 직무기술서를 분석하고 있습니다.' });
+      else if (noticeParsing) startProgress(NOTICE_PROGRESS_STEPS, { label: '공고문 분석 중', note: '직무기술서 분석은 끝났고 공고문을 분석하고 있습니다.' });
+    }
+
     function stopProgress(doneText, noteText) {
       if (progressTimer) clearInterval(progressTimer);
       progressTimer = null;
@@ -3153,7 +3461,8 @@
       progressSlowState = null;
       progressSlowAfterSeconds = 20;
       progressWrap.setAttribute('aria-busy', 'false');
-      setTimeout(() => { progressWrap.style.display = 'none'; }, 1200);
+      if (progressHideTimer) clearTimeout(progressHideTimer);
+      progressHideTimer = setTimeout(() => { progressWrap.style.display = 'none'; }, 1200);
     }
 
     function updateSelectedCount() {
@@ -3330,6 +3639,22 @@
       if (INTERVIEW_ANSWER_SLOT_LABELS[key]) return INTERVIEW_ANSWER_SLOT_LABELS[key];
       if (key.startsWith('additional_evidence_')) return '추가 행동증거';
       return key || '-';
+    }
+
+    // 면접위원끼리 똑같이 진행하는 데 필요한 문구. 화면과 복사본이 함께 씀.
+    function interviewerRuleLines(guide) {
+      const lines = [];
+      const policy = guide.candidate_evidence_policy || {};
+      const alternative = policy.standardized_alternative_scenario || {};
+      if (alternative.enabled && alternative.prompt) {
+        lines.push(`경험이 없을 때 줄 대체상황: ${String(alternative.prompt)}`);
+        if (alternative.delivery_rule) lines.push(`대체상황 제시 방법: ${String(alternative.delivery_rule)}`);
+        const accepted = Array.isArray(policy.accepted_evidence_types) ? policy.accepted_evidence_types : [];
+        if (accepted.length) lines.push(`경험으로 인정하는 것: ${accepted.join(' · ')}`);
+      }
+      const formula = guide.weighted_score_formula || {};
+      if (formula.formula) lines.push(`종합점수: ${String(formula.formula)}. ${String(formula.rounding_rule || '')}`.trim());
+      return lines;
     }
 
     function renderQuestionList(items) {
@@ -3576,6 +3901,12 @@
             noAnswer.textContent = `무응답: ${String(guide.no_answer_rule.rule)}`;
             details.appendChild(noAnswer);
           }
+          interviewerRuleLines(guide).forEach((value) => {
+            const rule = document.createElement('div');
+            rule.className = 'rating-instruction';
+            rule.textContent = value;
+            details.appendChild(rule);
+          });
           if (guide.interviewer_instruction) {
             const instruction = document.createElement('div');
             instruction.className = 'rating-instruction';
@@ -3660,6 +3991,7 @@
                   reviewer_ref: 'browser-local-reviewer',
                   expected_review_id: Number(existing?.reviewId || 0),
                 }),
+                signal: AbortSignal.timeout(30000),
               });
               const payload = await readApiResponse(response);
               if (!response.ok) {
@@ -3671,7 +4003,9 @@
                 phase: 'recorded',
                 verdict,
                 reviewId: Number(payload?.data?.id || 0) || null,
-                message: verdict === 'approve' ? '승인 기록 완료' : '수정 요청이 다음 생성에 반영됩니다.',
+                message: verdict === 'approve'
+                  ? '승인 기록 완료'
+                  : '수정 요청을 저장했습니다. 이 서버에서 같은 능력단위로 문항을 만들면 이 문장과 고칠 점이 AI 요청에 들어갑니다.',
               });
             } catch (error) {
               const conflict = Number(error.httpStatus || 0) === 409;
@@ -3679,7 +4013,7 @@
                 phase: conflict ? 'conflict' : 'error',
                 message: conflict
                   ? '다른 검토가 먼저 저장되었습니다. 새 문항을 생성해 최신 상태에서 다시 확인해 주세요.'
-                  : `기록 실패: ${String(error.message || error)}`,
+                  : `기록 실패: ${thrownErrorText(error)}`,
               });
             } finally {
               endQuestionReviewRequest();
@@ -3709,6 +4043,7 @@
                     note: '브라우저에서 최근 검토 결정 취소',
                     expected_review_id: Number(existing.reviewId || 0) || undefined,
                   }),
+                  signal: AbortSignal.timeout(30000),
                 },
               );
               const payload = await readApiResponse(response);
@@ -3728,7 +4063,7 @@
                 phase: conflict ? 'conflict' : 'recorded',
                 message: conflict
                   ? '다른 검토가 먼저 저장되었습니다. 새 문항을 생성해 최신 상태에서 다시 확인해 주세요.'
-                  : `되돌리기 실패: ${String(error.message || error)}`,
+                  : `되돌리기 실패: ${thrownErrorText(error)}`,
               });
             } finally {
               endQuestionReviewRequest();
@@ -3886,12 +4221,9 @@
         return '';
       }
       const lines = [];
-      for (const item of rows) {
+      for (const [position, item] of rows.entries()) {
         const q = item && typeof item === 'object' ? item : {};
-        const parsedIndex = Number(item && item.index);
-        const no = Number.isFinite(parsedIndex) && parsedIndex > 0
-          ? parsedIndex
-          : lines.length + 1;
+        const no = position + 1;
         const question = String((q && q.question) || '').trim();
         const source = String((q && q.question_source) || '').trim();
         const ready = typeof (q && q.ready) === 'boolean'
@@ -4001,6 +4333,7 @@
           if (guide.no_answer_rule && guide.no_answer_rule.rule) {
             lines.push(`   - 무응답: ${String(guide.no_answer_rule.rule)}`);
           }
+          interviewerRuleLines(guide).forEach(value => lines.push(`   - ${value}`));
           if (!ratingLevels.length && guide.anchors && typeof guide.anchors === 'object') {
             [['high', '상'], ['medium', '중'], ['low', '하']].forEach(([key, label]) => {
               if (guide.anchors[key]) lines.push(`   - ${label}: ${String(guide.anchors[key])}`);
@@ -4040,6 +4373,9 @@
       if (generatedQuestionsText) {
         generatedQuestionsText.value = buildGeneratedQuestionsText(items);
       }
+      if (btnCopyGeneratedQuestionsText) {
+        btnCopyGeneratedQuestionsText.disabled = !generatedQuestionsText?.value;
+      }
     }
 
     function copyGeneratedQuestionsText() {
@@ -4047,26 +4383,24 @@
       if (!text || !btnCopyGeneratedQuestionsText) {
         return;
       }
-      const done = () => {
-        btnCopyGeneratedQuestionsText.textContent = '복사 완료';
+      const done = (copied = true) => {
+        btnCopyGeneratedQuestionsText.textContent = copied ? '복사 완료' : '복사 안 됨 · 아래 글을 Ctrl+C로 복사';
         if (questionTextCopyTimer) {
           window.clearTimeout(questionTextCopyTimer);
         }
         questionTextCopyTimer = window.setTimeout(() => {
           if (btnCopyGeneratedQuestionsText) btnCopyGeneratedQuestionsText.textContent = '목록 복사';
-        }, 1200);
+        }, copied ? 1200 : 6000);
+      };
+      const copySelected = () => {
+        generatedQuestionsText?.select();
+        done(document.execCommand('copy'));
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done).catch(() => {
-          generatedQuestionsText?.select();
-          if (document.execCommand('copy')) done();
-        });
+        navigator.clipboard.writeText(text).then(() => done()).catch(copySelected);
         return;
       }
-      generatedQuestionsText?.select();
-      if (document.execCommand('copy')) {
-        done();
-      }
+      copySelected();
     }
 
     function renderNcs(matches) {
@@ -4387,12 +4721,9 @@
         renderExactDetailRetrievalNotice(ncsRetrievalNotice, {}, []);
         populateNcsUnitSelect(suggestions, false);
         ncsSearch.value = displayTerms[0] || '';
-        if (!noticeText.value.trim()) {
-          noticeText.value = (dutyText.value || '').trim() || (reviewDuties.value || '').trim();
-        }
-        if (!evalTextManual.value.trim()) {
-          evalTextManual.value = (evalText.value || '').trim();
-        }
+        // 직접입력 칸에 앞 채용 건의 글이 남아 있을 수 있어 지금 올린 자료의 내용으로 바꿈.
+        noticeText.value = (dutyText.value || '').trim() || (reviewDuties.value || '').trim();
+        evalTextManual.value = (evalText.value || '').trim();
         selectedCount.textContent = `자동 확정 보류 · 후보 ${suggestions.length}개를 확인해 주세요.`;
         errorBox.textContent = `${partialText}문서의 세분류 표기${termText}를 공식 NCS 세분류로 자동 확정하지 않았습니다. 후보 선택 화면으로 전환했으니 해당 능력단위를 확인해 주세요. 업로드 내용과 면접 설정은 그대로 유지됩니다.`;
       } else {
@@ -4441,7 +4772,7 @@
       renderExactDetailRetrievalNotice(ncsRetrievalNotice, {}, []);
       const q = encodeURIComponent(query || '');
       try {
-        const res = await fetch(`/api/ncs/units/options?q=${q}&limit=500`);
+        const res = await fetch(`/api/ncs/units/options?q=${q}&limit=500`, { signal: AbortSignal.timeout(120000) });
         const data = await readApiResponse(res);
         if (requestId !== manualNcsRequestId) return false;
         if (!res.ok) {
@@ -4505,6 +4836,7 @@
       }
       const requestGenerationProvider = detectedGenerationProvider();
       const requestGenerationApiKey = currentGenerationApiKey();
+      const requestInputRevision = inputRevision;
       questionGenerationInFlight = true;
       try {
         const mode = inputMode.value || 'upload';
@@ -4601,6 +4933,7 @@
           res = await fetch('/api/jd/strategy/upload', {
             method: 'POST',
             body: fd,
+            signal: AbortSignal.timeout(GENERATION_WAIT_LIMIT_MS),
           });
         } else {
           const noticeText = document.getElementById('noticeText').value.trim();
@@ -4648,6 +4981,7 @@
               avoid_questions: currentQuestionTexts(),
               generation_offset: questionGenerationOffset,
             }),
+            signal: AbortSignal.timeout(GENERATION_WAIT_LIMIT_MS),
           });
         }
 
@@ -4656,7 +4990,7 @@
         try {
           data = JSON.parse(text);
         } catch {
-          throw new Error(text);
+          throw new Error(unreadableResponseText(res.status));
         }
         if (!res.ok) {
           if (data.detail && typeof data.detail === 'object') {
@@ -4669,17 +5003,19 @@
             }
             return;
           }
-          throw new Error(data.detail || JSON.stringify(data));
+          throw new Error(apiErrorMessage(data, `요청 처리 실패 (HTTP ${res.status})`));
         }
 
         render(data);
+        // 만드는 동안 자료를 바꿨으면 방금 온 문항은 앞 자료의 것임.
+        setResultsStale(inputRevision !== requestInputRevision);
         const generatedCount = Array.isArray(data.generated_questions)
           ? data.generated_questions.length
           : (Array.isArray(data?.strategy?.interview_questions) ? data.strategy.interview_questions.length : 0);
         questionGenerationOffset += Math.max(0, generatedCount);
         stopProgress('완료');
       } catch (e) {
-        const msg = String(e.message || e);
+        const msg = thrownErrorText(e);
         errorBox.style.display = 'block';
         errorBox.textContent = `오류: ${msg}`;
         errorBox.focus();
@@ -4695,13 +5031,14 @@
     };
 
     btnSearchNcs.onclick = async () => {
+      if (btnSearchNcs.disabled) return;
       try {
         btnSearchNcs.disabled = true;
         btnSearchNcs.textContent = '검색 중...';
         await loadNcsOptions(ncsSearch.value.trim());
       } catch (e) {
         errorBox.style.display = 'block';
-        errorBox.textContent = `NCS 검색 오류: ${String(e.message || e)}`;
+        errorBox.textContent = `NCS 검색 오류: ${thrownErrorText(e)}`;
       } finally {
         btnSearchNcs.disabled = false;
         btnSearchNcs.textContent = 'NCS 검색';
@@ -4716,14 +5053,26 @@
         await loadNcsOptions('');
       } catch (e) {
         errorBox.style.display = 'block';
-        errorBox.textContent = `NCS 새로고침 오류: ${String(e.message || e)}`;
+        errorBox.textContent = `NCS 새로고침 오류: ${thrownErrorText(e)}`;
       } finally {
         btnRefreshNcs.disabled = false;
         btnRefreshNcs.textContent = '목록 새로고침';
       }
     };
 
-    ncsSelect.addEventListener('change', updateSelectedCount);
+    ncsSelect.addEventListener('change', () => {
+      setResultsStale(true);
+      updateSelectedCount();
+      syncGenerationButtonState();
+    });
+    noticeText.addEventListener('change', () => {
+      setResultsStale(true);
+      syncGenerationButtonState();
+    });
+    evalTextManual.addEventListener('change', () => {
+      setResultsStale(true);
+      syncGenerationButtonState();
+    });
     ncsSearch.addEventListener('keydown', async (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();

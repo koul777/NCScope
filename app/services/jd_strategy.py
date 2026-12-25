@@ -2484,6 +2484,19 @@ def _refresh_ncs_code_main_question_repeat_metadata(rows: list[dict[str, Any]]) 
             seen_by_signature.setdefault(signature, []).append(question)
 
 
+# "22.9kV", "(2022)" and "2026. 3. 1." are values inside a sentence, not list numbers.
+_ITEM_MARK = r"\d{1,2}[.)](?!\d|\s+\d{1,2}[.)]\s)"
+_ITEM_NUMBER = rf"(?<!\S)(?<!\d\.\s)(?={_ITEM_MARK})"
+_SENTENCE_END = r"(?<=[.!?。])(?<!\d\.)\s+"
+
+
+def split_source_items(text: str, *extra: str) -> list[str]:
+    """Split one flattened source text into its sentences and list items, without the item marks."""
+    parts = re.split("|".join((_SENTENCE_END, r"(?=[○◦•▪●]\s)", _ITEM_NUMBER, *extra)), text)
+    items = (re.sub(rf"^{_ITEM_MARK}\s*", "", part.strip(" -·•○◦▪●*")).strip(" -·•○◦▪●") for part in parts)
+    return [item for item in items if item]
+
+
 def _job_context_excerpt(
     value: Any,
     *,
@@ -2505,14 +2518,7 @@ def _job_context_excerpt(
     )
     if not compact:
         return ""
-    segments = [
-        re.sub(r"^[-•*○◦▪●\s]+", "", part).strip(" -·•○◦▪●")
-        for part in re.split(
-            r"(?<=[.!?。])\s+|(?=[○◦•▪●]\s)|(?=\d+[.)]\s)|\s+[|｜]\s+",
-            compact,
-        )
-        if len(part.strip()) >= 12
-    ]
+    segments = [part for part in split_source_items(compact, r"\s+[|｜]\s+") if len(part) >= 12]
     if not segments:
         segments = [compact]
     normalized_anchors = [
@@ -5253,7 +5259,10 @@ def _candidate_safe_source_task(
         if isinstance(value, (dict, list, tuple)):
             continue
         text = re.sub(r"\s+", " ", str(value or "")).strip()
-        text = re.sub(r"^(?:[-*•·ㆍ]|\(?\d+[.)])\s*", "", text).strip()
+        # NCS numbers its criteria "1.1"; "1.5톤 미만" and dates are values.
+        text = re.sub(
+            r"^(?:[-*•·ㆍ]|\(?\d{1,2}(?:\.\d{1,2}){1,2}\.?(?=\s+[가-힣])|\(?\d{1,2}[.)](?!\s*\d))\s*", "", text
+        ).strip()
         if not text:
             continue
         compact_text = re.sub(r"[\s·ㆍ․]+", "", text).casefold()

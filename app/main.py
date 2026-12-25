@@ -110,6 +110,7 @@ from app.services.jd_strategy import (
     normalize_question_dedup_key,
     review_ocr_terms_with_openai,
     rerank_ncs_matches,
+    split_source_items,
 )
 from app.services.ncs import map_ncs
 from app.services.provider_config import (
@@ -3810,6 +3811,19 @@ def _dimension_midpoint_evidence(dimension: str, *, method: str, focus_label: st
     return f"'{focus}' 과제의 {dimension}: {behavior}"
 
 
+def _scoring_basis(method: str) -> tuple[str, str]:
+    """What an answer is scored on, and what must be tried before a 1.
+
+    Only an experience interview offers a substitute scenario.  The other
+    methods already give every candidate the same task, and their delivery rule
+    says so, so a rule asking for one would make panels run them differently.
+    """
+
+    if str(method or "").strip() == "경험면접":
+        return "직접·유사경험 또는 표준화 대체상황에서", "유사경험 확인과 표준화 대체상황 제시 뒤에도"
+    return "모든 지원자에게 똑같이 준 과제에서", "주질문과 정해진 꼬리질문을 모두 한 뒤에도"
+
+
 def _dimension_scorecards(
     dimensions: list[str],
     *,
@@ -3820,6 +3834,7 @@ def _dimension_scorecards(
     if len(clean) != 4 or len(set(clean)) != 4:
         return []
     scorecards: list[dict[str, Any]] = []
+    basis, exhausted = _scoring_basis(method)
     for dimension in clean:
         observable = _dimension_observable_evidence(
             dimension,
@@ -3838,20 +3853,20 @@ def _dimension_scorecards(
                 "weight": 25,
                 "critical_floor": 1,
                 "no_answer_rule": (
-                    "직접 직무경험이 없다는 이유만으로 1점을 부여하지 않는다. 유사경험 확인과 "
-                    "표준화 대체상황 제시 뒤에도 이 차원의 관찰행동 또는 검증 근거가 0개이면 1점으로 기록한다."
+                    f"직접 직무경험이 없다는 이유만으로 1점을 부여하지 않는다. {exhausted} "
+                    "이 차원의 관찰행동 또는 검증 근거가 0개이면 1점으로 기록한다."
                 ),
                 "anchors": {
                     "5": (
-                        f"{dimension} 5점: 직접·유사경험 또는 표준화 대체상황에서 {observable}을 충족하고, "
+                        f"{dimension} 5점: {basis} {observable}을 충족하고, "
                         "핵심 판단·행동 2개 이상을 문서·수치·기록·피드백 중 1개 이상의 검증 근거와 일관되게 연결한다."
                     ),
                     "3": (
-                        f"{dimension} 3점: 직접·유사경험 또는 표준화 대체상황에서 {midpoint}. "
+                        f"{dimension} 3점: {basis} {midpoint}. "
                         "답변에서 확인된 1개 근거만 기록하고 추정으로 보완하지 않는다."
                     ),
                     "1": (
-                        f"{dimension} 1점: 유사경험 확인과 동일한 대체상황 제시 뒤에도 {observable}에 해당하는 "
+                        f"{dimension} 1점: {exhausted} {observable}에 해당하는 "
                         "관찰행동이 0개이거나 문서·수치·기록·피드백으로 확인할 근거가 0개이다."
                     ),
                 },
@@ -3875,7 +3890,11 @@ def _candidate_evidence_policy(method: str, focus_label: str) -> dict[str, Any]:
             "no_direct_job_experience": {
                 "classification": "경험 경로 없음",
                 "score_effect": "감점 없음",
-                "interviewer_action": "유사경험을 한 번 확인한 뒤 표준화 대체상황을 제시한다.",
+                "interviewer_action": (
+                    "유사경험을 한 번 확인한 뒤 표준화 대체상황을 제시한다."
+                    if experience_method
+                    else "경험 유무를 따로 묻지 않고 모두에게 같은 과제로 평정한다."
+                ),
             },
             "analogous_evidence_provided": {
                 "classification": "평가 가능한 행동근거",
@@ -3885,7 +3904,7 @@ def _candidate_evidence_policy(method: str, focus_label: str) -> dict[str, Any]:
             "no_observable_evidence_after_alternative": {
                 "classification": "근거 없음",
                 "score_effect": "해당 평가차원의 무근거 규칙 적용",
-                "interviewer_action": "유사경험 확인과 표준화 대체상황 뒤에도 관찰근거가 없을 때만 1점을 기록한다.",
+                "interviewer_action": f"{_scoring_basis(method)[1]} 관찰근거가 없을 때만 1점을 기록한다.",
             },
         },
         "standardized_alternative_scenario": {
@@ -3948,7 +3967,7 @@ def _assessment_operating_fields(
         "no_answer_rule": {
             "score": 1,
             "rule": (
-                "직접 직무경험이 없다는 답은 무응답이 아니다. 유사경험 확인과 표준화 대체상황까지 제시한 뒤에도 "
+                f"직접 직무경험이 없다는 답은 무응답이 아니다. {_scoring_basis(method)[1]} "
                 "관찰 가능한 행동 또는 검증 근거가 없을 때만 해당 평가차원을 1점으로 기록한다."
             ),
         },
@@ -5274,11 +5293,7 @@ def _presentation_source_segments(text: str, anchors: list[str], limit: int = 6)
     )
     if not compact:
         return []
-    segments = [
-        re.sub(r"\s+", " ", chunk).strip(" -·•○◦▪")
-        for chunk in re.split(r"(?<=[.!?。])\s+|(?=[○◦•▪●]\s)|(?=\d+[.)]\s)", compact)
-        if len(chunk.strip()) >= 8
-    ]
+    segments = [part for part in split_source_items(compact) if len(part) >= 8]
     normalized_anchors = [re.sub(r"\s+", "", str(value or "").lower()) for value in anchors if str(value or "").strip()]
     matched = []
     for segment in segments:
@@ -5317,7 +5332,6 @@ def _presentation_work_segments(text: str, anchors: list[str], limit: int = 6) -
     )
     working_text = duty_match.group(1).strip() if duty_match else compact
     working_text = re.sub(r"(?:※|참고\s*사항).*?$", "", working_text).strip()
-    working_text = re.sub(r"(?=\d+[.)]\s*)", "\n", working_text)
     working_text = re.sub(r"(?=[○◦•▪●])", "\n", working_text)
     working_text = re.sub(
         r"(?=(?:능력단위\s*[·.]?\s*정의|필요\s*지식|필요\s*기술|직무\s*수행\s*태도|필요\s*자격|직업\s*기초\s*능력))",
@@ -5325,9 +5339,7 @@ def _presentation_work_segments(text: str, anchors: list[str], limit: int = 6) -
         working_text,
     )
     segments = [
-        re.sub(r"\s+", " ", part).strip(" -·•○◦▪●")
-        for part in re.split(r"\n+|(?<=[.!?。])\s+", working_text)
-        if len(part.strip()) >= 10
+        re.sub(r"\s+", " ", part) for part in split_source_items(working_text, r"\n+") if len(part) >= 10
     ]
     if not segments:
         return []
@@ -5637,12 +5649,38 @@ def _presentation_material_prompt_text(packet: dict[str, Any] | None) -> str:
     return "\n".join(lines)[:7000]
 
 
-def _attach_presentation_material_packet(strategy: dict[str, Any], packet: dict[str, Any] | None) -> dict[str, Any]:
+def _presentation_packet_for_unit(code: str, inputs: dict[str, Any]) -> dict[str, Any] | None:
+    """Build the packet of one more ability unit from the same job sources."""
+    units = [
+        row for row in (inputs.get("ncs_matches") or [])
+        if isinstance(row, dict) and str(row.get("ncsClCd") or "").strip() == code
+    ]
+    if not units:
+        return None
+    return _build_presentation_material_packet(**{**inputs, "ncs_matches": units[:1]})
+
+
+def _attach_presentation_material_packet(
+    strategy: dict[str, Any],
+    packet: dict[str, Any] | None,
+    packet_inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(strategy, dict) or not isinstance(packet, dict):
         return strategy
+    representative = packet
+    # Several presentation questions may be planned on different ability units.
+    # Each one needs the materials of its own unit, or its task and rubric would
+    # describe different work.
+    packets_by_code = {str(representative.get("ncs_code") or "").strip(): representative}
     for question in strategy.get("interview_questions") or []:
         if not isinstance(question, dict) or str(question.get("type") or question.get("method") or "").strip() != "발표면접":
             continue
+        code = str(question.get("ncsClCd") or "").strip()
+        if code and code not in packets_by_code:
+            packets_by_code[code] = (
+                _presentation_packet_for_unit(code, packet_inputs) if packet_inputs else None
+            ) or representative
+        packet = packets_by_code[code] if code else representative
         conditions = dict(question.get("task_conditions") or {}) if isinstance(question.get("task_conditions"), dict) else {}
         packet_materials = [
             str(value).strip()
@@ -5682,7 +5720,7 @@ def _attach_presentation_material_packet(strategy: dict[str, Any], packet: dict[
         )
         question["task_conditions"] = conditions
         question["presentation_material"] = packet
-    strategy["presentation_material"] = packet
+    strategy["presentation_material"] = representative
     strategy["presentation_material_generated"] = True
     strategy["presentation_material_review_required"] = True
     return strategy
@@ -8435,11 +8473,26 @@ def _zip_declared_entry_count(data: bytes) -> int | None:
     return metadata[0] if metadata is not None else None
 
 
+_UPLOAD_LABELS = {
+    "jd_file": "직무기술서 파일",
+    "notice_file": "공고문 파일",
+    "presentation_material_file": "발표자료 파일",
+}
+
+
+def _upload_label(label: str) -> str:
+    """담당자가 보는 안내에는 요청 칸 이름(jd_file) 대신 화면에서 부르는 이름을 쓴다."""
+    for field_name, spoken in _UPLOAD_LABELS.items():
+        if label == field_name or label.startswith((f"{field_name}:", f"{field_name}/", f"{field_name} ")):
+            return spoken + label[len(field_name):]
+    return label
+
+
 def _reject_hwp_upload(label: str, filename: str | None = None) -> None:
     if _suffix_of(filename or "") in _BLOCKED_DOC_SUFFIXES:
         raise HTTPException(
             status_code=400,
-            detail=f"{label}은(는) HWP/HWPX 형식입니다. PDF로 변환 후 탑재해 주세요.",
+            detail=f"{_upload_label(label)}이 HWP/HWPX 형식입니다. PDF로 바꿔 다시 올려 주세요.",
         )
 
 
@@ -8568,8 +8621,8 @@ def _parse_single_document_upload(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"{label} 이미지에서 텍스트를 읽지 못했습니다. "
-                    "세분류 검증을 위해 PDF로 변환해 다시 탑재해 주세요."
+                    f"{_upload_label(label)}의 그림에서 글자를 읽지 못했습니다. "
+                    "그림이 깨지지 않았는지 확인하거나, PDF로 변환해 다시 올려 주세요."
                 ),
             ) from exc
         raise HTTPException(
@@ -8935,6 +8988,23 @@ def _quality_feedback_context(ncs_matches: list[dict[str, Any]] | None) -> str:
         return ""
     contexts = [feedback_prompt_context(events, code, max_items=4) for code in codes[:6]]
     return "\n\n".join(context for context in contexts if context)
+
+
+# The authoring prompt keeps only the first 2,200 characters of this context.
+_FEEDBACK_CONTEXT_CHARS = 1400
+
+
+def _reviewed_history_context(questions: list[str], ncs_matches: list[dict[str, Any]] | None) -> str:
+    """Put what reviewers asked for ahead of the questions to avoid.
+
+    Twenty earlier questions fill the prompt's share by themselves, and the
+    page promises that a change request is applied to the next questions.
+    """
+
+    feedback = _quality_feedback_context(ncs_matches)
+    if len(feedback) > _FEEDBACK_CONTEXT_CHARS:
+        feedback = feedback[:_FEEDBACK_CONTEXT_CHARS].rsplit("\n", 1)[0]
+    return _join_generation_context(feedback, _build_avoid_questions_context(questions, max_items=20))
 
 
 def _join_generation_context(*parts: str) -> str:
@@ -9762,7 +9832,7 @@ def _sanitize_request_generation_model(
             detail={
                 "code": "generation_model_invalid",
                 "provider": _request_generation_provider(provider or _configured_generation_provider()),
-                "message": "generation_model 형식이 올바르지 않습니다.",
+                "message": "생성 모델 이름의 형식이 올바르지 않습니다.",
                 "retryable": False,
             },
         ) from exc
@@ -13785,7 +13855,9 @@ def _public_structured_follow_ups(value: Any) -> list[dict[str, Any]]:
             "evidence_target": _clean_question_text(
                 raw.get("evidence_target"), max_chars=800
             ),
-            "prompt": _clean_question_text(raw.get("prompt"), max_chars=500),
+            "prompt": _clean_question_text(
+                raw.get("prompt"), max_chars=_PUBLIC_FOLLOW_UP_MAX_CHARS
+            ),
             "ask_limit": ask_limit,
         }
         if all(row[key] for key in ("trigger", "answer_slot", "evidence_target", "prompt")) and ask_limit == 1:
@@ -14108,6 +14180,12 @@ def _public_ksa_evidence(value: Any) -> list[dict[str, Any]]:
     return output
 
 
+# Public rows must carry the sentence that passed review, not a shortened copy.
+# Keep these at the longest text ``codex_question_schema.json`` accepts.
+_PUBLIC_QUESTION_MAX_CHARS = 1200
+_PUBLIC_FOLLOW_UP_MAX_CHARS = 600
+
+
 def _public_question_support_fields(item: Any) -> dict[str, Any]:
     """Copy the complete interviewer kit without leaking model/runtime fields."""
 
@@ -14117,9 +14195,11 @@ def _public_question_support_fields(item: Any) -> dict[str, Any]:
     follow_ups = _public_question_string_list(
         item.get("follow_ups"),
         max_items=8,
-        max_chars=260,
+        max_chars=_PUBLIC_FOLLOW_UP_MAX_CHARS,
     )
-    single_follow_up = _clean_question_text(item.get("follow_up"), max_chars=260)
+    single_follow_up = _clean_question_text(
+        item.get("follow_up"), max_chars=_PUBLIC_FOLLOW_UP_MAX_CHARS
+    )
     if single_follow_up and single_follow_up not in follow_ups:
         follow_ups.insert(0, single_follow_up)
     if follow_ups:
@@ -14192,7 +14272,9 @@ def _extract_generated_question_items(
     for idx, item in enumerate(questions, start=1):
         if not isinstance(item, dict):
             continue
-        question = _clean_question_text(item.get("question"), max_chars=400)
+        question = _clean_question_text(
+            item.get("question"), max_chars=_PUBLIC_QUESTION_MAX_CHARS
+        )
         if not question:
             continue
         row = {
@@ -14266,7 +14348,9 @@ def _extract_all_generated_question_items(strategy: Any) -> list[dict[str, Any]]
             "ready": False,
         }
         if isinstance(item, dict):
-            question = _clean_question_text(item.get("question"), max_chars=400)
+            question = _clean_question_text(
+                item.get("question"), max_chars=_PUBLIC_QUESTION_MAX_CHARS
+            )
             row["question"] = question
             row["type"] = str(item.get("type") or item.get("method") or "").strip()
             row["ncsClCd"] = str(
@@ -14354,7 +14438,7 @@ def _normalize_generated_questions(
     raw_questions: Any,
     *,
     expected_count: int | None = None,
-    max_item_chars: int = 500,
+    max_item_chars: int = _PUBLIC_QUESTION_MAX_CHARS,
 ) -> list[dict[str, Any]]:
     """Normalize heterogeneous question rows into a unified export shape."""
 
@@ -18174,7 +18258,7 @@ async def jd_strategy_upload(
         ncs_items=ncs_items,
         ncs_matches=ncs_matches,
     )
-    presentation_material_packet = _build_presentation_material_packet(
+    presentation_material_inputs = dict(
         interview_methods=interview_methods,
         jd_text=jd_text,
         notice_text=notice_context,
@@ -18184,9 +18268,9 @@ async def jd_strategy_upload(
         ncs_ksa=ncs_ksa,
         supplemental_text=presentation_material_text,
     )
+    presentation_material_packet = _build_presentation_material_packet(**presentation_material_inputs)
     presentation_material_prompt = _presentation_material_prompt_text(presentation_material_packet)
-    avoid_context = _build_avoid_questions_context(request_avoid_questions, max_items=20)
-    avoid_context = _join_generation_context(avoid_context, _quality_feedback_context(ncs_matches))
+    avoid_context = _reviewed_history_context(request_avoid_questions, ncs_matches)
     avoid_context = _join_generation_context(avoid_context, presentation_material_prompt)
     enable_ai_refine = bool(inferred_keywords or reviewed_keywords or ai_ncs_code_candidates)
 
@@ -18235,7 +18319,11 @@ async def jd_strategy_upload(
             e,
             provider=request_generation_provider,
         ) from e
-    strategy = _attach_presentation_material_packet(strategy, presentation_material_packet)
+    strategy = _attach_presentation_material_packet(
+        strategy,
+        presentation_material_packet,
+        presentation_material_inputs,
+    )
     _register_question_quality_evidence(
         strategy,
         source_endpoint="/api/jd/strategy/upload",
@@ -18639,7 +18727,7 @@ async def generate_questions_from_text(request: Request, payload: dict) -> dict:
         ncs_items=ncs_matches,
         ncs_matches=ncs_matches,
     )
-    presentation_material_packet = _build_presentation_material_packet(
+    presentation_material_inputs = dict(
         interview_methods=interview_methods,
         jd_text=notice_text,
         notice_text=prompt_notice_text,
@@ -18649,9 +18737,9 @@ async def generate_questions_from_text(request: Request, payload: dict) -> dict:
         ncs_ksa=ncs_ksa,
         supplemental_text=presentation_material_text,
     )
+    presentation_material_packet = _build_presentation_material_packet(**presentation_material_inputs)
     presentation_material_prompt = _presentation_material_prompt_text(presentation_material_packet)
-    avoid_context = _build_avoid_questions_context(request_avoid_questions, max_items=20)
-    avoid_context = _join_generation_context(avoid_context, _quality_feedback_context(ncs_matches))
+    avoid_context = _reviewed_history_context(request_avoid_questions, ncs_matches)
     avoid_context = _join_generation_context(avoid_context, presentation_material_prompt)
 
     build_kwargs = {
@@ -18699,7 +18787,11 @@ async def generate_questions_from_text(request: Request, payload: dict) -> dict:
             e,
             provider=request_generation_provider,
         ) from e
-    strategy = _attach_presentation_material_packet(strategy, presentation_material_packet)
+    strategy = _attach_presentation_material_packet(
+        strategy,
+        presentation_material_packet,
+        presentation_material_inputs,
+    )
     _register_question_quality_evidence(
         strategy,
         source_endpoint="/api/questions/generate-from-text",

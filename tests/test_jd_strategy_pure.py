@@ -561,6 +561,20 @@ def test_planned_question_sequence_preserves_server_original_index_metadata():
     assert result[0]["retry_original_index"] == 7
 
 
+@pytest.mark.parametrize(
+    ("criterion", "expected"),
+    [
+        ("1.1 조직의 전략에 따라 인력 수요를 파악한다", "조직의 전략에 따라 인력 수요를 파악한다"),
+        ("3.2.1 채용 공고를 작성한다", "채용 공고를 작성한다"),
+        ("(1) 인력 수요를 파악한다", "인력 수요를 파악한다"),
+        ("1.5톤 미만 지게차를 점검한다", "1.5톤 미만 지게차를 점검한다"),
+        ("2026. 12. 1. 기준으로 정원을 확인한다", "2026. 12. 1. 기준으로 정원을 확인한다"),
+    ],
+)
+def test_candidate_safe_source_task_drops_the_number_not_a_value(criterion: str, expected: str) -> None:
+    assert jd_strategy._candidate_safe_source_task({"performanceCriteria": [criterion]}, "인사기획") == expected
+
+
 def test_candidate_safe_source_task_skips_official_and_shortened_aliases() -> None:
     row = {
         "performanceCriteria": [
